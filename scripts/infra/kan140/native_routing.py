@@ -38,11 +38,10 @@ https://easypanel.io/docs/api/domains/listDomains (GET, optional project/service
 https://easypanel.io/docs/api/domains/createDomain (POST; updates Traefik)
 https://easypanel.io/docs/api/domains/deleteDomain (POST, id)
 The public response schema is unspecified; the operator has verified the actual
-listDomains response is a bare list ([] when empty). panel_client does NOT allow
-the GET.
-Supply read_domains: an operator-verified, authoritative, exhaustive ADMIN read
-of GET /api/listDomains WITHOUT filters, returning that list of full domain
-definitions directly. No guessed envelopes, private client calls or credentials here.
+listDomains response is a bare list ([] when empty). Supply read_domains using
+the authenticated panel_client.call('listDomains', {}) operation WITHOUT filters,
+an authoritative exhaustive ADMIN read returning full domain definitions.
+No guessed envelopes, private client calls or credentials here.
 Do not normalize away routing-affecting fields; unknown matching fields fail
 closed. Confirm installed createDomain does not start CPU workloads and that
 the first deploy generates aliases from registered domains. Neither behavior
