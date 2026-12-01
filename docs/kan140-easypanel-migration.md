@@ -1,5 +1,57 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Instalacao pos-merge PR183: 01/12/2026
+
+Merge36e631516b166555e3dda4791aa94558b0b9737d confirmado. A biblioteca
+revisada foi instalada em um diretorio imutavel separado, sem trocar ponteiro
+ativo, runtime canonico, servicos, rotas ou ownership. Os14arquivos foram
+obtidos dos blobs Git exatos do merge, evitando conversao CRLF do checkout.
+Bundle SHA256 ec6dc073fa1fe84c13a89a52276e30a15581357d8ef7918bd4ab43824a608aae,
+em /opt/clicaepede/kan140-runtime- seguido desse hash. Diretorioprivado0700,
+arquivos0600, importacoes sem bytecode verificadas, backup.lock e fsync.
+Recibo privado install-183.json registra os hashes e o escopo library_only.
+
+Conferencia posterior: mesmos IDs e versoes atuais dos servicos, todos healthy;
+PostgreSQL1537,Redis1537,Evolution2408. O valor2199 registrado nas etapas
+anteriores e historico, nao uma versao a restaurar. Registro oficial de restore
+preservado, nenhuma lease/recurso temporario restante. Provideropen, webhook
+e worker OFF, timerinactive/disabled. Pareamento preservado; nenhum envio/QR.
+
+Instalacao nao equivale a execucao da migracao. A retomada parcial requer
+ensaio nativo em daemon descartavel: nomes fixos de volumes/servicos nao podem
+ser exercitados como fixture no host compartilhado da VPS. Continuam pendentes
+cutover e aceites UI/dominio/ownership/rollback; checklist9/19,Em andamento.
+
+### Integracao nativa descartavel
+
+O ensaio revelou divergencia entre o inventario feito pelo CLI e a consulta
+raw de ServiceSpec: Docker CLI service inspect usa insertDefaults=true.
+Leitura somente consulta dos tres servicos reais confirmou que PostgreSQL e
+Redis divergem sem essa opcao e sao iguais com ela, sem mudanca de versao.
+O adaptador agora pede a mesma opcao fixa ao daemon. A comparacao completa e
+CAS continuam estritos; nenhum campo/default e removido ou normalizado no
+cliente para esconder drift. A biblioteca antiga ja instalada NAO foi
+substituida por esta correcao ainda nao mergeada; nenhum cutover permitido.
+
+partial_recovery_native.py executa o nucleo reconcile_partial com Engine
+Unix real, ServiceSpecs completos/CAS, Files/backup.lock/publicacao/load reais
+e verificadores reais de origem e continuidade. Usa nove volumes sinteticos
+previamente ausentes, servicos de sleep em imagem BusyBox fixada e rede overlay
+interna, sem dados de aplicacao, credenciais, portas ou WhatsApp.
+
+Interrompe controladamente apos o rebind real do primeiro servico e depois
+da substituicao/fsync da sentinela, antes de publicar o manifesto. Um novo
+Coordinator deve concluir somente as etapas restantes, sem recopia, e uma
+nova chamada nao pode alterar versoes/specs. Nao e prova de SIGKILL. O painel
+e o preflight sao fixtures explicitamente locais: o teste NAO comprova os
+gates de producao nem gestao pela interface real do EasyPanel.
+
+Execucao somente no job dedicado Retomada parcial com Engine real, daemon
+descartavel exclusivo, opt-in explicito e Linux root. Nao executar na VPS,
+nao adaptar nomes/politicas para contornar bloqueios e nao usar resultado
+desse teste como autorizacao automatica de cutover. Journal duravel registra
+os recursos exatos antes de criar; limpeza restrita a esses recursos e pins.
+
 ## Reconciliacao parcial apos copia comprovada
 
 A biblioteca managed_lifecycle.Coordinator oferece reconcile_partial() para
