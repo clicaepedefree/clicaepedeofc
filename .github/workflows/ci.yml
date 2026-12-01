@@ -60,6 +60,55 @@ jobs:
           set -e
           sudo env GITHUB_ACTIONS=true KAN140_FRESHNESS_INTEGRATION=true python3 -B scripts/infra/kan140/rollback_freshness_native_test.py
 
+  partial-recovery-native:
+    name: Retomada parcial com Engine real
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fixar Engine e CLI iguais a VPS no runner descartavel
+        run: |
+          set -e
+          test -z "$(docker container ls --all --quiet)"
+          test "$(docker info --format '{{.Swarm.LocalNodeState}}')" = inactive
+          curl --fail --silent --show-error https://download.docker.com/linux/ubuntu/gpg -o "$RUNNER_TEMP/docker.asc"
+          sudo gpg --dearmor --yes -o /usr/share/keyrings/docker.gpg "$RUNNER_TEMP/docker.asc"
+          echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable' | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends docker-ce=5:29.8.2-1~ubuntu.24.04~noble docker-ce-cli=5:29.8.2-1~ubuntu.24.04~noble containerd.io=2.3.6-1~ubuntu.24.04~noble
+          sudo systemctl restart docker
+          test "$(docker version --format '{{.Server.APIVersion}}')" = 1.56
+      - name: Preparar daemon descartavel e imagem sintetica fixada
+        run: |
+          set -e
+          test -z "$(docker container ls --all --quiet)"
+          test "$(docker info --format '{{.Swarm.LocalNodeState}}')" = inactive
+          docker version
+          docker swarm init --advertise-addr 127.0.0.1
+          docker pull busybox:1.37.0-musl@sha256:5624bb6777cf469b1fb50ae3f981b15d2715ee2fffaf20b9998cfb7843726835
+          sudo install -d -m 700 /var/lib/kan140-partial183
+      - name: Interromper e reconciliar rollback sintetico sem recopia
+        run: |
+          set -e
+          sudo env GITHUB_ACTIONS=true KAN140_PARTIAL183_NATIVE=true python3 -B scripts/infra/kan140/partial_recovery_native.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --image busybox:1.37.0-musl@sha256:5624bb6777cf469b1fb50ae3f981b15d2715ee2fffaf20b9998cfb7843726835 \
+            --exclusive-disposable-daemon --reviewed-full-spec-transport
+      - name: Preservar journals sinteticos de sucesso ou falha
+        if: always()
+        run: |
+          if test -d /var/lib/kan140-partial183; then
+            sudo tar -C /var/lib/kan140-partial183 -czf "$RUNNER_TEMP/kan140-partial-recovery.tgz" .
+            sudo chmod 644 "$RUNNER_TEMP/kan140-partial-recovery.tgz"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kan140-partial-recovery
+          path: ${{ runner.temp }}/kan140-partial-recovery.tgz
+          if-no-files-found: ignore
+          retention-days: 7
+
   test-and-build:
     name: Testes e build
     runs-on: ubuntu-latest
