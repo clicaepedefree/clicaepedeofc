@@ -144,7 +144,7 @@ class UnixEngineAPI:
     def _request(self, method, path, body=None):
         # Defense in depth: even private helpers cannot select arbitrary routes.
         allowed = ((method == 'GET' and path in ('/version', '/v1.56/containers/json?all=1')) or
-                   (method == 'GET' and re.fullmatch(r'/v1\.56/services/[a-z0-9]{25}', path)) or
+                   (method == 'GET' and re.fullmatch(r'/v1\.56/services/[a-z0-9]{25}\?insertDefaults=true', path)) or
                    (method == 'GET' and re.fullmatch(r'/v1\.56/containers/[a-f0-9]{64}/json', path)) or
                    (method == 'POST' and re.fullmatch(
                        r'/v1\.56/(services/[a-z0-9]{25}/update\?version=[0-9]{1,20}|'
@@ -215,7 +215,10 @@ class UnixEngineAPI:
         sid = _id(sid, True)
         self._services.pop(sid, None)
         self._ready()
-        value = _json(self._request('GET', '/v1.56/services/' + sid).body)
+        # The saved baseline comes from Docker CLI service inspect, which asks
+        # the daemon for defaults too. Keep the FULL spec comparable, not a
+        # client-side normalization that could hide actual configuration drift.
+        value = _json(self._request('GET', '/v1.56/services/' + sid + '?insertDefaults=true').body)
         try:
             spec, version = value['Spec'], value['Version']['Index']
             _require(value['ID'] == sid and type(spec) is dict and type(version) is int

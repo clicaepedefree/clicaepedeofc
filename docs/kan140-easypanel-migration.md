@@ -24,6 +24,15 @@ cutover e aceites UI/dominio/ownership/rollback; checklist9/19,Em andamento.
 
 ### Integracao nativa descartavel
 
+O ensaio revelou divergencia entre o inventario feito pelo CLI e a consulta
+raw de ServiceSpec: Docker CLI service inspect usa insertDefaults=true.
+Leitura somente consulta dos tres servicos reais confirmou que PostgreSQL e
+Redis divergem sem essa opcao e sao iguais com ela, sem mudanca de versao.
+O adaptador agora pede a mesma opcao fixa ao daemon. A comparacao completa e
+CAS continuam estritos; nenhum campo/default e removido ou normalizado no
+cliente para esconder drift. A biblioteca antiga ja instalada NAO foi
+substituida por esta correcao ainda nao mergeada; nenhum cutover permitido.
+
 partial_recovery_native.py executa o nucleo reconcile_partial com Engine
 Unix real, ServiceSpecs completos/CAS, Files/backup.lock/publicacao/load reais
 e verificadores reais de origem e continuidade. Usa nove volumes sinteticos

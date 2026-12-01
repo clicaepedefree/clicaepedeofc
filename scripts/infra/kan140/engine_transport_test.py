@@ -102,12 +102,20 @@ class EngineTransportTests(unittest.TestCase):
     def test_pin_and_unversioned_probe_before_first_operation(self):
         self.inspected()
         self.assertEqual([r[0][:2] for r in self.http.requests], [
-            ('GET', '/version'), ('GET', '/v1.56/services/' + SID)])
+            ('GET', '/version'), ('GET', '/v1.56/services/' + SID + '?insertDefaults=true')])
         self.assertEqual(len(self.http.connections), 2)
         self.assertTrue(all(c.close.call_count == 1 for c, _ in self.http.connections))
         for args, kwargs in self.http.requests:
             self.assertNotIn('Authorization', kwargs['headers'])
             self.assertEqual(kwargs['headers']['Connection'], 'close')
+
+    def test_service_inspection_without_daemon_defaults_or_extra_queries_is_denied(self):
+        for suffix in ('', '?insertDefaults=false', '?insertDefaults=1',
+                       '?insertDefaults=true&extra=1'):
+            with self.subTest(suffix=suffix):
+                self.rejected(lambda: self.api._request('GET', '/v1.56/services/' + SID + suffix),
+                              'operation-denied')
+        self.assertEqual(self.http.requests, [])
 
     def test_api_configuration_has_no_upgrade_or_endpoint_override(self):
         for version in ('auto', '1.55', '1.57', None):
