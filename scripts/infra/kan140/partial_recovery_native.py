@@ -44,6 +44,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 
 
@@ -533,10 +534,13 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except BaseException:
+    except BaseException as error:
         # Do not print private Engine responses, exception payloads or tracebacks.
         print(json.dumps({'status': 'fail', 'production_acceptance': False,
                           'panel_ui_proven': False, 'bot_enabled': False,
                           'phase': SAFE_PHASE,
-                          'code': 'native-fixture-failed-see-private-intent'}))
+                          'code': 'native-fixture-failed-see-private-intent',
+                          'error_type': type(error).__name__,
+                          'frames': [{'file': Path(frame.filename).name, 'line': frame.lineno}
+                                     for frame in traceback.extract_tb(error.__traceback__)[-6:]]}))
         raise SystemExit(1)
