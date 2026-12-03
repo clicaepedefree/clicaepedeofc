@@ -1,5 +1,47 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Operacao continua apos merge184
+
+PR184 mergeado em301a36e5b3dc887c9ef048dec2a9ad7d5e07dfea. Biblioteca
+instalada em diretorio versionado separado, bundle
+ada8892a0f21000e0e354a6a9adee688574eec6ee0b9bdd8ed33865ca88143fd,
+sem alterar ponteiro ativo ou workloads. Revisor conferiu14blobs Git exatos.
+Probe real somente leitura confirmou API1.56, statx e comparacao FullSpec
+estrita CLI/Engine igual nos tres servicos, mesmas versoes1537/1537/2408.
+Nenhuma mensagem, QR, logout ou ativacao do bot.
+
+Preparacao real dos host-file mounts PASS em01/12: tres roles e oito arquivos
+privados conferidos, fonte330e2732076c0f19eb525a49ea6f34fc47e042af09eb16c055c79ee798498357.
+Controller existente desabilitado, jobs terminais, dominio nativo ausente
+antes/depois e FullSpecs/versoes inalterados. Sem copia dos bancos, deploy,
+rotas ou ownership. Recibo root postmerge184-stage.json indica explicitamente
+live_gates_authorized=false: staged files nao liberam os gates de producao.
+
+MigrationOperator compoe Coordinator e Routing em uma unica operation_scope.
+A trava real do backup fica adquirida do begin da transacao de rota ate a
+verificacao publica final; os metodos do mesmo coordenador reutilizam essa
+trava sem abrir outro flock. Escopos aninhados, chamadas recursivas e uso de
+outra thread sao rejeitados. A trava NAO comprova exclusao dos outros
+mutadores do Docker/painel/proxy: o instalador deve cercar esses escritores.
+
+O operador exige workload_check, verificadores de origem/destinos, gates e
+quatro coletores de prova: antes do primeiro deploy, backend nativo direto,
+HTTPS publico depois do corte e managed quiescente antes do retorno. Nao
+tem CLI, credenciais, criacao de clientes nem valores padrao que liberem os
+gates. Nao substituir esses coletores por callbacks que retornam True.
+
+Na recuperacao explicita, before_rollback_resume restaura as rotas usando
+a MESMA transacao duravel antes do primeiro resume de rollback. Retorno
+nao comprovado, resultado truthy, excecao ou ambiguidade bloqueiam todos os
+resumes. A retomada parcial reconfirma a rota, sem copiar os dados novamente.
+Nao ha recuperacao automatica depois de uma excecao no corte. Estados legacy
+ou copia incompleta permanecem rejeitados para reconciliacao manual.
+
+Estes adaptadores e os testes offline/daemon descartavel nao constituem
+aceite da migracao real. Ainda e necessario construir/validar os coletores
+do host e o fencing externo, coordenar as provas de dominio/UI/persistencia e
+concluir o corte e rollback operacional. KAN1409/19Em andamento; bot OFF.
+
 ## Instalacao pos-merge PR183: 01/12/2026
 
 Merge36e631516b166555e3dda4791aa94558b0b9737d confirmado. A biblioteca

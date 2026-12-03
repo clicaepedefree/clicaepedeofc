@@ -458,7 +458,13 @@ def run(args):
         require(owner == files.read('lifecycle.json')['rollback_publication'], 'missing-manifest-not-completed')
         require(owner['volumes'] == runtime.SWARM_VOLUMES, 'wrong-published-volumes')
         before = snapshots()
-        require(coordinator().reconcile_partial() == result, 'idempotent-result')
+        scoped = coordinator()
+        with scoped.operation_scope():
+            require(runtime._lock_depth == 1, 'scope-lock-depth-before')
+            require(scoped.reconcile_partial() == result, 'idempotent-result')
+            require(runtime._lock_depth == 1, 'scope-lock-depth-after')
+        require(runtime._lock_depth == 0, 'scope-lock-not-released')
+        evidence.append('shared-lock-scope: depth-one-across-reconciliation')
         require(snapshots() == before and runtime.load() == owner, 'idempotent-runtime-drift')
         with backup.locked(root):
             require(collector(copied, deadline=work_end) == tuple(copied), 'managed-source-drift')

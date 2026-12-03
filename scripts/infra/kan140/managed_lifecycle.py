@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 import signal
+import threading
 import time
 
 import managed_cutover as managed
@@ -169,7 +170,7 @@ class Coordinator:
     """
     def __init__(self, *, api, engine, backup, runtime, stage, transfer, fixture,
                  gates, files=None, before_deploy=None, workload_check=None, rollback_freshness=None,
-                 rollback_targets=None, seconds=600,
+                 rollback_targets=None, before_rollback_resume=None, seconds=600,
                  monotonic=time.monotonic, sleep=time.sleep):
         require(type(seconds) in (int, float) and 0 < seconds <= 900, 'deadline-policy')
         self.api, self.engine, self.backup, self.runtime = api, engine, backup, runtime
@@ -184,6 +185,41 @@ class Coordinator:
         require(rollback_freshness is None or callable(rollback_freshness), 'rollback-freshness-hook')
         self.source_freshness = rollback_freshness
         self.target_continuity = rollback_targets
+        require(before_rollback_resume is None or callable(before_rollback_resume), 'rollback-routing-hook')
+        self.before_rollback_resume = before_rollback_resume
+        self._scope_owner = None
+        self._operation_active = False
+
+    @contextmanager
+    def operation_scope(self):
+        """One real backup lock across data AND route operations; never re-flock.
+
+        Single-thread, single-coordinator capability. It does not establish the
+        separate external exclusion of panel/daemon/file writers. Nested scopes
+        and recursive lifecycle calls reject rather than waiting on our lock.
+        """
+        require(self._scope_owner is None and not self._operation_active, 'operation-scope-active')
+        with self.backup.locked(self.backup.ROOT):
+            self._scope_owner = threading.current_thread()
+            try:
+                yield self
+            finally:
+                self._scope_owner = None
+
+    @contextmanager
+    def _locked(self):
+        if self._scope_owner is None:
+            with self.operation_scope():
+                with self._locked():
+                    yield
+            return
+        require(self._scope_owner is threading.current_thread(), 'operation-scope-thread')
+        require(not self._operation_active, 'lifecycle-operation-active')
+        self._operation_active = True
+        try:
+            yield
+        finally:
+            self._operation_active = False
 
     def checkpoint(self, phase, **values):
         self.state.update(values)
@@ -426,6 +462,13 @@ class Coordinator:
                     same(self.runtime.load(), owner), 'rollback-owner-unproven')
         for name, value in (('swarm.json', source), ('compose-disabled.json', receipt)):
             require(not self.files.exists(name) or same(self.files.read(name), value), 'rollback-artifact-drift')
+        if self.before_rollback_resume is not None:
+            require(self.native().get('enabled') is False, 'controller-reenabled')
+            self.idle()
+            self.quiescent(set(self.runtime.VOLUMES.values()) | set(managed.OLD_VOLUMES.values()))
+            def restore_routes():
+                require(self.before_rollback_resume() is True, 'rollback-routing-unproven')
+            self.mutate('restore-routing-before-resume', restore_routes)
         self.rollback_file('swarm.json', source, 'write-swarm-source')
         self.rollback_file('compose-disabled.json', receipt, 'write-disabled-receipt')
         for role in ROLES:
@@ -466,7 +509,7 @@ class Coordinator:
         Read observations determine whether a CAS update is still needed. An
         already applied rebind/resume is adopted, not issued a second time.
         """
-        with self.backup.locked(self.backup.ROOT):
+        with self._locked():
             self.end = self.clock() + self.seconds
             self.preflight()
             self.state = self.files.read('lifecycle.json')
@@ -616,7 +659,7 @@ class Coordinator:
             self.end = previous_end
 
     def cutover(self):
-        with self.backup.locked(self.backup.ROOT):
+        with self._locked():
             self.end = self.clock() + self.seconds
             self.preflight()
             require(not self.files.exists('lifecycle.json') and self.runtime.load() is None,
@@ -684,7 +727,7 @@ class Coordinator:
                 raise
 
     def recover(self):
-        with self.backup.locked(self.backup.ROOT):
+        with self._locked():
             self.end = self.clock() + self.seconds
             self.preflight()
             self.state = self.files.read('lifecycle.json')
