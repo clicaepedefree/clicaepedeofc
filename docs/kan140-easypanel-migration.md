@@ -1,5 +1,44 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Protecao de manutencao: preparacao dos adaptadores
+
+O PR186 ja foi aplicado: restore.py canonico651074c e ensaio offsite real
+PASS138.276s,37tabelas/1262linhas,1instancia/1sessao; cleanup completo e bot OFF.
+Esta nova etapa nao repete a instalacao nem corta a stack. Acrescenta a transacao
+de manutencao com adaptadores separados. A auditoria agregada de readiness fica
+para uma etapa separada, com supervisao do prazo total das chamadas bloqueantes.
+Nenhum relatorio, arquivo presente ou typed proof pode virar REQUIRED_GATES.
+
+Fence registra intents duraveis antes de cada mudanca, recusa adocao/replay de
+transacao interrompida e usa um guard DENY-ONLY separado para a API administrativa
+HTTP/HTTPS. Nao modifica as rotas/access guards existentes nem o dominio Evolution.
+Nonce de owner atribui a resposta418 ao guard desta transacao; pedido com desafio
+novo evita reutilizar uma observacao anterior. NativeProbe usa GET fixo sem
+credenciais/proxy/redirect, TLS verificado e processo filho com prazo total20s.
+
+O conjunto de timers inclui backup, monitor, recover, RETENTION, monitor/retry
+do scheduler. WhatsApp fica fora de qualquer retomada e deve estar previamente
+desligado, junto com o worker. Nunca habilitar unidades nem alterar configuracao
+para cumprir um teste. Trabalho ativo/pendente, drift ou resultado ambiguo bloqueia.
+Nao drenar um job bloqueado na mesma backup.lock mantida pelo operador.
+
+O armazenamento concreto exige paths fixos, metadados/revisoes CAS, permissoes
+root e fsync; criacao inicial nao pode sobrescrever um arquivo surgido entre
+check e criacao. Teste Linux/root usa somente diretorios temporarios descartaveis.
+Teste de filesystem nao e prova de exclusao do Docker ou painel em producao.
+
+PRE-REQUISITO AINDA EXTERNO: demonstrar exclusao continua de mutadores do painel,
+Docker, arquivos e jobs manuais/configurados por toda a transacao. Callback,
+objeto tipado, arquivo presente ou backup.lock sozinhos nao comprovam isso.
+Os adaptadores nao devem receber callbacks que retornam True sem essa prova.
+Armar/release continuam operacoes explicitas, com autorizacao separada para
+release e identidade de evidencia final; nenhuma expiracao ou rollback automatico.
+
+Nao instalar/armar esta versao na VPS antes do merge, revisao dos adaptadores e
+plano operacional de exclusao. Nenhum CLI ou montagem automatica dos gates e
+fornecido. KAN1409/19 Em andamento; aceites reais de corte/UI/dominio/retorno
+continuam pendentes. Bot permanece OFF sem mensagens, QR ou logout.
+
 ## Pos-merge185: bloqueio de restauracao Redis, 02/12/2026
 
 PR185 mergeado em 4f35c0c72a2c7d30dacfaa6a199f49d7bc3966fc. Biblioteca
