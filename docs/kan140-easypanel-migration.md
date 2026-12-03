@@ -1,5 +1,42 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Pos-merge185: bloqueio de restauracao Redis, 02/12/2026
+
+PR185 mergeado em 4f35c0c72a2c7d30dacfaa6a199f49d7bc3966fc. Biblioteca
+instalada em diretorio separado, bundle
+214fcf7a6adaa4097524e452bd9b9131b5ed75880edbc36dafb415afffbb4173.
+Probe somente leitura confirmou os 15 arquivos e FullSpecs CLI/Engine iguais.
+Servicos originais saudaveis, versoes 1537/1537/2447; bot e worker desligados.
+
+O novo ensaio offsite isolado falhou antes do retorno de dados, no fingerprint
+Redis. A repeticao instrumentada identificou redis-fingerprint-limit. Leitura
+agregada confirmou um hash legitimo com 10.321 campos e 2.525.720 bytes:
+ultrapassa o limite anterior de 10.000 campos, sem evidencia de corrupcao.
+Download/decriptacao foram comprovados; cleanup interno e inventario posterior
+sem recursos/lease restantes. O recibo oficial de restore nao foi alterado.
+Essas tentativas NAO comprovam uma restauracao recente bem-sucedida.
+
+A correcao eleva SOMENTE hashes a 25.000 campos, preservando ordenacao,
+valores, expiracoes e algoritmo de digest. Mantem 16MiB cumulativos de bytes,
+100.000 frames, 10.000 chaves/paginas e 10.000 elementos para os outros tipos.
+MEMORY USAGE SAMPLES 0 continua antes das leituras completas; essa verificacao
+nao equivale a um limite exato de heap Lua ou tempo de execucao.
+
+Regressoes nativas sinteticas cobrem reload de 12.000 campos, corrupcao,
+25.000 aceitos/25.001 rejeitados, limite global compartilhado, limites dos
+demais tipos e digest identico ao anterior para dados antes aceitos.
+Codigos de erro Redis conhecidos sao expostos sem payload; texto desconhecido
+continua redigido e falha nunca se transforma em sucesso.
+
+O novo pin LF de restore.py e
+651074c911f8a47b36b54f71de0b703e9b9cdcae1b436efa92bcfb6963a991dc.
+NAO executar o novo rehearsal contra o canonico antigo nem contornar pins.
+Apos merge/revisao, instalar esse arquivo com backup, lock e hash exato;
+somente depois repetir o ensaio offsite e comprovar health/cleanup/recibo.
+Esta entrega nao instala a correcao canonica nem autoriza corte da migracao.
+KAN-140 permanece 9/19 Em andamento, bot OFF. Coletores/fencing ficam para
+a proxima etapa, apos resolver e provar este bloqueio.
+
 ## Operacao continua apos merge184
 
 PR184 mergeado em301a36e5b3dc887c9ef048dec2a9ad7d5e07dfea. Biblioteca

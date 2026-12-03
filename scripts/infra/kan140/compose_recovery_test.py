@@ -31,7 +31,7 @@ PINS = {
     'restore-recover.py': 'aaed3e17a38941b1f4ec6a1b93fecf3062a4eff2290128753101c3ed67041a84',
     'backup.py': '5152f3ff2d94119ce1b851ceae4a03b8d23a6ff63bdc15c724a132017d5a0308',
     'runtime.py': '41f2b899cc2e77a018ddc7e0a7fd1fcded6368209d8b299523346ada446baed3',
-    'restore.py': 'ea35a72beac23c1c19b4ab936653c5ac8f50bf89e08369381bc5e224389cfe1f',
+    'restore.py': '651074c911f8a47b36b54f71de0b703e9b9cdcae1b436efa92bcfb6963a991dc',
     'data_snapshot.py': 'febf01d5647c42f41506b8a97b987cc6de734fbe636395f67965f29a508c2d11',
 }
 ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',

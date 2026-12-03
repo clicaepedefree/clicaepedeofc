@@ -19,7 +19,7 @@ CANONICAL = Path('/opt/clicaepede/kan133')
 PINS = {
     'runtime.py': '41f2b899cc2e77a018ddc7e0a7fd1fcded6368209d8b299523346ada446baed3',
     'backup.py': '5152f3ff2d94119ce1b851ceae4a03b8d23a6ff63bdc15c724a132017d5a0308',
-    'restore.py': 'ea35a72beac23c1c19b4ab936653c5ac8f50bf89e08369381bc5e224389cfe1f',
+    'restore.py': '651074c911f8a47b36b54f71de0b703e9b9cdcae1b436efa92bcfb6963a991dc',
     'restore-offsite.py': '92d4077e68299f3f1e53ab7417ecb9154a22fda7b6ba56827e71538146ffcb7b',
 }
 BOUND_BACKUP = None
@@ -89,6 +89,13 @@ def public_result(result):
                    'compose-evolution-dependencies-unproven',
                    'compose-storage-restart-data-mismatch', 'compose-redis-restart-data-mismatch',
                    'compose-application-restart-data-mismatch', 'compose-session-volume-restart-mismatch',
+                   'redis-readiness', 'redis-rdb-not-loaded', 'redis-canary-collision',
+                   'redis-enable-aof', 'redis-aof-rewrite', 'redis-config-rewrite',
+                   'redis-restart-readiness', 'redis-aof-restart-canary',
+                   'redis-restart-aof-disabled', 'redis-restored-data-mismatch',
+                   'redis-data-fingerprint', 'redis-fingerprint-limit',
+                   'redis-expiry-window', 'redis-expiry-range', 'redis-unsupported-type',
+                   'redis-fingerprint-unavailable',
                    'postgres-data-fingerprint-rejected', 'evolution-api-or-restored-session-gate-failed'}
         output['stage'] = result.get('stage') if result.get('stage') in stages else 'unreported'
         output['reason'] = result.get('gate') if result.get('gate') in reasons else 'unclassified-validation-failure'

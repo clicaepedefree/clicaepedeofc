@@ -13,6 +13,39 @@ import rehearsal_offsite as r
 
 
 class OffsiteRehearsalTests(unittest.TestCase):
+    def test_old_installed_restore_is_rejected_before_loading_or_download(self):
+        def reject_old_restore(path, digest=None):
+            if path == r.CANONICAL / 'restore.py':
+                self.assertEqual(digest, r.PINS['restore.py'])
+                raise ValueError('canonical-source-drift')
+        with mock.patch.object(r, 'native_enabled', return_value=True), \
+                mock.patch.dict(r.os.environ, {'KAN140_LATEST_DATA_RETURN': 'false'}), \
+                mock.patch.object(r, 'trusted', side_effect=reject_old_restore), \
+                mock.patch.object(r, 'verified_module') as loaded, \
+                mock.patch.object(r, 'LATEST_MODE', False), \
+                self.assertRaisesRegex(ValueError, 'canonical-source-drift'):
+            r.main()
+        loaded.assert_not_called()
+
+    def test_fixed_redis_failures_remain_identifiable_without_payloads(self):
+        for reason in ('redis-fingerprint-limit', 'redis-expiry-window', 'redis-expiry-range',
+                       'redis-unsupported-type', 'redis-fingerprint-unavailable',
+                       'redis-data-fingerprint', 'redis-aof-rewrite', 'redis-config-rewrite',
+                       'redis-aof-restart-canary', 'redis-restored-data-mismatch'):
+            with self.subTest(reason=reason):
+                output = r.public_result({'status': 'fail', 'gate': reason,
+                    'stage': 'redis-rdb-to-aof', 'cleanup_verified': True})
+                self.assertEqual(output['reason'], reason)
+                self.assertEqual(output['status'], 'fail')
+                self.assertTrue(output['cleanup_verified'])
+
+    def test_unknown_redis_error_text_remains_redacted_and_failure(self):
+        output = r.public_result({'status': 'fail', 'gate': 'redis-private-customer-content',
+            'stage': 'redis-rdb-to-aof', 'cleanup_verified': True})
+        self.assertEqual(output['reason'], 'unclassified-validation-failure')
+        self.assertNotIn('customer-content', json.dumps(output))
+        self.assertEqual(output['status'], 'fail')
+
     def test_latest_mode_rejects_older_installed_recover_before_loading_modules(self):
         with mock.patch.object(r, 'native_enabled', return_value=True), \
                 mock.patch.dict(r.os.environ, {'KAN140_LATEST_DATA_RETURN': 'true'}), \
