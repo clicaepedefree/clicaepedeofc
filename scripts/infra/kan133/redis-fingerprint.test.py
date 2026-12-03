@@ -131,6 +131,59 @@ class RealRedisFingerprintTests(unittest.TestCase):
         self.assertEqual(self.snapshot()[0], before[0])
         self.assertNotEqual(self.snapshot(), before)
 
+    def seed_hash(self, name, size):
+        self.redis('EVAL', "for i=1,tonumber(ARGV[1]) do "
+                   "redis.call('HSET',KEYS[1],tostring(i),'fixture-'..tostring(i)) end return 1",
+                   '1', name, str(size))
+
+    def test_large_hash_survives_reload_and_still_detects_corruption(self):
+        self.seed_hash('fixture-large-hash', 12000)
+        started = time.monotonic()
+        before = self.snapshot()
+        self.assertLess(time.monotonic() - started, 20, 'Fingerprint exceeded restore command deadline')
+        self.assertEqual(before[0], 1)
+        self.restart_aof()
+        self.assertEqual(self.snapshot(), before)
+        self.redis('HSET', 'fixture-large-hash', '12000', 'fixture-corrupt')
+        self.assertNotEqual(self.snapshot(), before)
+
+    def test_hash_boundary_25000_accepts_25001_rejects(self):
+        self.seed_hash('fixture-boundary-hash', 25000)
+        started = time.monotonic()
+        self.assertEqual(self.snapshot()[0], 1)
+        self.assertLess(time.monotonic() - started, 20, 'Fingerprint exceeded restore command deadline')
+        self.redis('HSET', 'fixture-boundary-hash', '25001', 'fixture-over-limit')
+        self.assertEqual(self.snapshot(expect_error=True), [-1, 'redis-fingerprint-limit'])
+
+    def test_multiple_large_hashes_still_share_global_frame_limit(self):
+        for index in range(3):
+            self.seed_hash('fixture-hash-' + str(index), 12000)
+        self.assertEqual(self.snapshot(expect_error=True), [-1, 'redis-fingerprint-limit'])
+
+    def test_other_collection_limits_remain_10000(self):
+        for command, arguments in (
+            ('SADD', "tostring(i)"), ('RPUSH', "tostring(i)"),
+            ('ZADD', "i,tostring(i)"), ('XADD', "'*','field',tostring(i)"),
+        ):
+            with self.subTest(command=command):
+                key = 'fixture-limit-' + command
+                self.redis('EVAL', "for i=1,10001 do redis.call('" + command +
+                           "',KEYS[1]," + arguments + ") end return 1", '1', key)
+                self.assertEqual(self.snapshot(expect_error=True), [-1, 'redis-fingerprint-limit'])
+                self.redis('DEL', key)
+
+    def test_previously_accepted_hash_has_identical_legacy_fingerprint(self):
+        self.seed_hash('fixture-hash', 10000)
+        self.redis('SET', 'fixture-string', 'fixture-value')
+        before = self.snapshot()
+        legacy_script = restore.REDIS_FINGERPRINT.replace(
+            "local collection_limit=kind=='hash' and 25000 or 10000\n", '').replace(
+            '>collection_limit', '>10000')
+        self.assertNotEqual(legacy_script, restore.REDIS_FINGERPRINT)
+        legacy = self.redis('EVAL', legacy_script, '0', 'fixture-canary-excluded',
+                            str(int(time.time() * 1000) + 120000), '1')
+        self.assertEqual(legacy, before)
+
     def test_changed_key_and_field_expirations_are_detected(self):
         self.redis('HSET', 'fixture-hash', 'field', 'fixture-value')
         self.redis('PEXPIRE', 'fixture-hash', '180000')
@@ -199,7 +252,7 @@ class RealRedisFingerprintTests(unittest.TestCase):
         result = self.redis('EVAL', restore.REDIS_FINGERPRINT, '0', 'canary', str(horizon))
         self.assertEqual(result, [-1, 'redis-expiry-window'])
         self.redis('DEL', 'fixture-expiring')
-        self.redis('EVAL', "for i=1,10001 do redis.call('HSET',KEYS[1],tostring(i),'fixture') end return 1",
+        self.redis('EVAL', "for i=1,10001 do redis.call('SADD',KEYS[1],tostring(i)) end return 1",
                    '1', 'fixture-too-large')
         self.assertEqual(self.snapshot(expect_error=True), [-1, 'redis-fingerprint-limit'])
 

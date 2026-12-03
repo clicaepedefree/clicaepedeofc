@@ -266,8 +266,9 @@ repeat
     key_count=key_count+1
     if key_count>10000 then reject('redis-fingerprint-limit') end
     local sizes={hash='HLEN',set='SCARD',list='LLEN',zset='ZCARD',stream='XLEN'}
+    local collection_limit=kind=='hash' and 25000 or 10000
     if sizes[kind] then
-     if redis.call(sizes[kind],key)>10000 then reject('redis-fingerprint-limit') end
+     if redis.call(sizes[kind],key)>collection_limit then reject('redis-fingerprint-limit') end
     elseif kind~='string' then reject('redis-unsupported-type') end
     -- Exact sampling bounds bytes before any whole-collection Lua allocation.
     if redis.call('MEMORY','USAGE',key,'SAMPLES',0)>16777216-total_bytes then
@@ -279,7 +280,7 @@ repeat
      if redis.call('STRLEN',key)>16777216-total_bytes then reject('redis-fingerprint-limit') end
      add(redis.call('GET',key))
     elseif kind=='hash' then
-     if redis.call('HLEN',key)>10000 then reject('redis-fingerprint-limit') end
+     if redis.call('HLEN',key)>collection_limit then reject('redis-fingerprint-limit') end
      local fields=redis.call('HKEYS',key)
      table.sort(fields)
      add(tostring(#fields))
