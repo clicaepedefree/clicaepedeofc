@@ -1,5 +1,40 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Leitor autenticado e inventario sem mutacoes
+
+PR187 mergeado em6b34e75c1b32b942f1ff3eb7588f204a732a8545. Biblioteca de19blobs
+instalada isoladamente, bundlea2912297aaf7b3a9cbe3f699455e55693ec43d064fbf785f46e1d482c9a2a284,
+sem ponteiro ativo/arming/restart. Nao repetir instalacao ou o restore186 como
+substituto de integracao dos novos adaptadores.
+
+UnitFiles completa o trusted_file_reader de ProductionRead: caminhos fixos,
+Linux/root, fd-walk nonsymlink de todos os parents, root:root, nlink1, limite de
+bytes e duas leituras independentes com verificacao de dados/metadados/bindings.
+Unidades e drop-ins aceitam apenas0600/0644; configs continuam EXATAMENTE0600.
+O inventario real mostrou as oito unidades KAN133 em0600 e as KAN135 em0644.
+Nao usar chmod para forcar compatibilidade ou tornar arquivos privados publicos.
+O modo efetivamente lido faz parte da assinatura; drift de modo ainda bloqueia.
+
+maintenance_inventory.collect usa ProductionRead somente para duas leituras
+iguais, rejeita jobs ativos/pendentes e observa os seis timers mais WhatsApp.
+Nao chama stop/start, nao aprova pins e sempre informa cutover_authorized=false
+e external_writer_exclusion_proven=false. Inventario nao e aprovacao TOFU.
+
+As verificacoes monotonic entre syscalls do leitor nao cancelam I/O bloqueante.
+Executar o inventario completo em processo com supervisao externa e prazo total,
+nao apenas timeout de socket/thread. A mesma regra continua pendente para o
+rascunho agregado HostReadiness, que segue fora da entrega e nao foi corrigido
+pela criacao deste inventario menor. Nao promover aquele rascunho como gate.
+
+Testes nativos usam exclusivamente unidades/configs temporarias; systemctl e
+exclusao externa nessas fixtures continuam simulados. Prova operacional exige
+leitura real supervisionada separada, sem publicar dados ou credenciais.
+Reader de producao nao aceita raiz de filesystem configuravel.
+
+Ainda faltam politica/manifesto de escritores exclusivos, aprovar pins por fonte
+independente, armar/ensaiar a protecao e concluir corte e aceites UI/dominio/
+persistencia/rollback. KAN1409/19 Em andamento; bot permanece desligado.
+
 ## Protecao de manutencao: preparacao dos adaptadores
 
 O PR186 ja foi aplicado: restore.py canonico651074c e ensaio offsite real
