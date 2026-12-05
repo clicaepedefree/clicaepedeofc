@@ -290,6 +290,26 @@ class ProductionReadTests(unittest.TestCase):
         self.assertEqual(len(h.file_reads), 16)
         self.assertTrue(all(limit == m.MAX_FILE for _, limit in h.file_reads))
 
+    def test_private_unit_files_are_accepted_without_chmod_or_losing_mode_pin(self):
+        h = Host()
+        before = h.reader.read()
+        path = '/etc/systemd/system/' + m.ALLOWED_TIMERS[0]
+        h.files[path] = replace(h.files[path], mode=0o600)
+        after = h.reader.read()
+        self.assertNotEqual(before.states[0].pin, after.states[0].pin)
+        self.assertTrue(all(state.idle for state in after.states))
+        self.assertEqual(h.commands, [])
+
+    def test_configs_must_stay_private_and_unsafe_unit_modes_remain_rejected(self):
+        for path, mode in ((m.CONFIGS[0], 0o644), (m.CONFIGS[1], 0o644),
+                           ('/etc/systemd/system/' + m.ALLOWED_TIMERS[0], 0o640),
+                           ('/etc/systemd/system/' + m.ALLOWED_TIMERS[0], 0o664)):
+            with self.subTest(path=path, mode=mode):
+                h = Host()
+                h.files[path] = replace(h.files[path], mode=mode)
+                with self.assertRaises(m.Rejected):
+                    h.reader.read()
+
     def test_rejects_unsafe_paths_before_reading_them(self):
         for field, value in (
             ('FragmentPath', '/tmp/evil'), ('FragmentPath', '/usr/lib/systemd/system/x.timer'),

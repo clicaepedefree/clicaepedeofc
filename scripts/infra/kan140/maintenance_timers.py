@@ -171,7 +171,7 @@ class ProductionRead:
                 and type(item.uid) is int and item.uid == 0
                 and type(item.gid) is int and item.gid == 0
                 and type(item.mode) is int
-                and item.mode == (0o600 if private else 0o644), 'file-unsafe')
+                and item.mode in ((0o600,) if private else (0o600, 0o644)), 'file-unsafe')
         return (path, sha(item.data), item.uid, item.gid, item.mode), item.data
 
     def read(self):
