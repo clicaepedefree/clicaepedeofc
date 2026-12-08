@@ -49,6 +49,10 @@ jobs:
         run: |
           set -e
           sudo env KAN140_UNIT_FILES_NATIVE=true python3 -B scripts/infra/kan140/maintenance_unit_files_test.py
+      - name: Validar leitura somente leitura do proxy em arquivos temporarios
+        run: |
+          set -e
+          sudo env KAN140_PROXY_NATIVE=true python3 -B scripts/infra/kan140/operational_proxy_test.py
       - name: Ensaiar permissoes Compose sem sessao real ou rede
         run: |
           set -e

@@ -322,7 +322,8 @@ class RealCompositionOfflineTests(unittest.TestCase):
             self.assertTrue(h.files.held)
             return True  # Offline writer-fence double, never external evidence.
 
-        routing = nr.Routing(api, store, api.read, domain_id='kan140-offline-test', fence=fenced)
+        routing = nr.Routing(api, store, api.read, domain_id='kan140-offline-test', fence=fenced,
+                             proxy_cleanup=lambda domain: fenced())  # Offline cleanup double only.
 
         def before():
             fenced()

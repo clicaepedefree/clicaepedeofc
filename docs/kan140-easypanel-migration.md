@@ -1,5 +1,79 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Retomada operacional e correcoes de dominio - 07/12/2026
+
+PR188 foi mergeado em97594c7b5fb38b171fdf8b20018b56c820d2e614. A biblioteca
+completa de21fontes foi instalada em diretorio versionado separado, bundle
+f47102be825fce3f885720e7c8072b4ba30dc2f54e313fe764693ecdf5ba36e6.
+Nao repetir essa instalacao. Ainda nao houve corte, publicacao de ownership,
+ativacao do Compose real nem remocao dos seletores legados.
+
+A leitura do backend realmente instalado identificou comportamento nao expresso
+na API publica: createDomain substitui o id solicitado por outro UUID. A fonte
+backend.js foi vinculada ao SHA256
+cb444f926aff132d827710b564d2a2f68bd839553c39f57cf34e088cb70b37da.
+O caminho inspecionado registra dados e gera configuracao do proxy; nao deploya
+workloads. Esta observacao estatica so vale para a imagem/fonte exatas.
+
+native_routing agora usa journal schema2 com inventario completo e duravel.
+Preparacao e tentativa POST sao estados distintos. Rejeicao conhecida antes
+do POST bloqueia adocao futura: um dominio identico surgido por outro escritor
+nao pode virar propriedade do migrador durante a recuperacao. Apos uma tentativa,
+somente uma adicao exatamente igual ao payload, exceto id, pode ser adotada;
+todos os registros anteriores precisam continuar iguais. O id real e persistido
+e nao pode ser substituido por outro na reconstrucao. Journals schema1 continuam
+restritos ao id fixo anterior. Nenhum POST ambiguo e repetido automaticamente.
+
+deleteDomain remove a linha antes de regenerar o proxy. Por isso a ausencia no
+inventario nao basta para declarar rollback: Routing exige proxy_cleanup(domain)
+com evidencia independente de ausencia na configuracao gerada E carregada.
+Callback ausente, falso ou erro conserva intents e bloqueia restored=True.
+Reconciliar a leitura depois de corrigir o proxy; nao repetir o DELETE ambiguo.
+
+operational_proxy implementa esse coletor de leitura: compara backend/imagem
+instalados, dominio efetivo, rotas HTTP/HTTPS, alias ligado ao container certo e
+os quatro access guards preservados. ProxyFiles aceita somente os dois arquivos
+fixos do proxy, root0644; recusa escrita/exclusao e caminhos alternativos.
+DockerLoadedConfig consulta a API interna do Traefik pelo endereco de rede do
+container inspecionado, sem publicar a API ou retornar seu payload a logs/Jira.
+verify_removed exige ausencia no inventario, arquivo gerado E proxy carregado,
+com controller desabilitado e releituras. Estado de health cambiante nao pode
+ser ignorado; apenas logs rolantes de health ficam fora da identidade estavel.
+O Traefik acrescenta metadados observability; aceitar somente a forma exata
+observada e testada, sem descartar campos arbitrarios da configuracao.
+
+operational_proofs fornece callbacks de leitura para a composicao real:
+gate anterior ao deploy, API local401/200 ligada aos IDs PostgreSQL, origem das
+migracoes da imagem, ownership/health/rede/aliases e prova publica posterior ao
+corte. Collectors externos continuam obrigatorios; um dict tipado ou lambdaTrue
+nao e evidencia de producao. O cliente publico deve estar fora da VPS e validar
+TLS, redirect, identidade do backend e guards, sem expor chave ou dados pessoais.
+
+operational_release implementa retomada em duas fases: commit dos resultados e
+remocao CAS somente dos guards pertencentes a transacao sob backup.lock; depois
+soltar a lock ANTES de iniciar timers originalmente ativos. Jobs Persistent
+podem terminar sem ficar bloqueados pela mesma lock. Espera governada por prazo
+monotonic de ate120s por checkpoint, nao apenas vinte polls curtos. Interrupcao
+ou resultado de start ambiguo exige reconciliacao manual; nao habilitar unidades
+nem retomar WhatsApp. O journal de manutencao e preservado.
+
+Inspecao real encontrou tambem cron de docker image prune e builder prune.
+Eles precisam integrar a politica de exclusao e a retomada documentada; os seis
+timers da biblioteca sozinhos nao abrangem todos os escritores do daemon.
+O helper particular de exclusao desses jobs ainda nao e um gate aprovado.
+
+O ensaio offsite de04/12 PASS incluiu retorno de dados recentes,37tabelas,
+1262linhas,1instancia/1sessao e cleanup. E historico: renovar backup/restore
+quando a janela final for executada. Nao substitui ensaio operacional isolado de
+reversao painel/dominio antes de retomar escritores antigos, nem aceite de UI.
+
+Em07/12 os tres Swarm originais estavam saudaveis, sessao open, worker/webhook
+desligados. A pedido do usuario, rejectCall=false e msgCall vazio tambem foram
+confirmados na instancia; bot pausado nao desativa essas configuracoes sozinho.
+Preservar esses valores durante copia/reinicio. Nao regenerar QR ou enviar
+mensagens sem combinar um teste separado. App segue na Vercel, Supabase intacto.
+Checklist permanece9/19 Em andamento. Testes sinteticos nao concluem a tarefa.
+
 ## Leitor autenticado e inventario sem mutacoes
 
 PR187 mergeado em6b34e75c1b32b942f1ff3eb7588f204a732a8545. Biblioteca de19blobs

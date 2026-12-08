@@ -70,6 +70,7 @@ class API:
     def __init__(self):
         self.domains, self.calls = [], []
         self.fail, self.read_fail = None, False
+        self.server_id = None
 
     def read(self):
         if self.read_fail:
@@ -81,9 +82,9 @@ class API:
         if self.fail == (operation, 'before'):
             raise OSError('private remote detail')
         if operation == 'createDomain':
-            self.domains.append(copy.deepcopy(payload))
+            self.domains.append({**copy.deepcopy(payload), 'id': self.server_id or payload['id']})
         elif operation == 'destroyDomain':
-            assert kwargs['domain_evidence'] == self.domains[0]
+            assert kwargs['domain_evidence'] in self.domains
             self.domains = [row for row in self.domains if row['id'] != payload['id']]
         else:
             raise AssertionError('no service operations allowed')
@@ -96,12 +97,14 @@ class RoutingTest(unittest.TestCase):
         self.store, self.api = Memory(), API()
         self.fenced = True
         self.external_access_guards_valid = True
+        self.proxy_clean = True
         self.routing = self.make()
         self.routing.begin(nr.digest(self.store.route))
 
     def make(self):
         return nr.Routing(self.api, self.store, self.api.read, domain_id='kan140-native-evo',
-                          fence=lambda: self.fenced and self.external_access_guards_valid)
+                          fence=lambda: self.fenced and self.external_access_guards_valid,
+                          proxy_cleanup=lambda domain: self.proxy_clean)
 
     def test_pending_create_cannot_be_called_rolled_back_from_empty_inventory(self):
         self.api.fail=('createDomain','before')
@@ -510,6 +513,263 @@ class RoutingTest(unittest.TestCase):
         self.store.record = nr.encode(row)
         with self.assertRaisesRegex(nr.Rejected, 'snapshot-drift'):
             self.register()
+
+    def server_inventory(self):
+        self.api.server_id = '63aa785d-5943-40f1-998d-e613b65cd82b'
+        self.api.domains = [{'id': 'unrelated', 'host': 'other.example.test',
+                             'wildcard': False, 'unknown': {'preserve': [1, True]}}]
+        return copy.deepcopy(self.api.domains)
+
+    def test_server_overrides_id_baseline_is_durable_before_one_post(self):
+        baseline = self.server_inventory()
+        call = self.api.call
+        def post(operation, payload, **kwargs):
+            row = nr.decode(self.store.record)
+            self.assertTrue(row['create_intent'])
+            self.assertEqual(row['domain_baseline'], baseline)
+            self.assertIsNone(row['actual_id'])
+            self.assertEqual(payload, row['requested_domain'])
+            return call(operation, payload, **kwargs)
+        self.api.call = post
+        self.register()
+        self.api.call = call
+        row = nr.decode(self.store.record)
+        self.assertEqual(row['actual_id'], self.api.server_id)
+        self.assertEqual(row['domain'], self.api.domains[-1])
+        self.assertEqual(self.routing.domain['id'], self.api.server_id)
+        restored = self.make()
+        self.assertEqual(restored.domain, row['domain'])
+        restored.registerNative(lambda: True)
+        restored.cutLegacy(lambda: True)
+        restored.verifyNative(lambda: True)
+        restored.rollbackRoutes(lambda: True)
+        self.assertEqual(self.api.domains, baseline)
+        self.assertEqual(self.api.calls, ['createDomain', 'destroyDomain'])
+
+    def test_server_adoption_checkpoint_crash_before_and_after_write(self):
+        for when in ('before', 'after'):
+            with self.subTest(when=when):
+                self.setUp()
+                self.server_inventory()
+                save = self.store.cas_record
+                def crash(expected, raw):
+                    if nr.decode(raw)['actual_id'] is not None:
+                        self.store.fail = ('record', when)
+                    save(expected, raw)
+                self.store.cas_record = crash
+                with self.assertRaises(OSError):
+                    self.register()
+                self.assertEqual(self.api.calls, ['createDomain'])
+                self.store.cas_record = save
+                resumed = self.make()
+                # Before adoption is durable, no cut/deploy readiness is inferred.
+                if when == 'before':
+                    with self.assertRaisesRegex(nr.Rejected, 'native-not-ready'):
+                        resumed.cutLegacy(lambda: True)
+                resumed.registerNative(lambda: True)
+                self.assertEqual(resumed.domain['id'], self.api.server_id)
+                self.assertEqual(self.api.calls, ['createDomain'])
+
+    def test_server_post_crash_reconstruct_can_reconcile_for_rollback(self):
+        self.server_inventory()
+        call = self.api.call
+        def die(*args, **kwargs):
+            call(*args, **kwargs)
+            raise KeyboardInterrupt()
+        self.api.call = die
+        with self.assertRaises(KeyboardInterrupt):
+            self.register()
+        self.assertIsNone(nr.decode(self.store.record)['actual_id'])
+        self.api.call = call
+        self.make().rollbackRoutes(lambda: True)
+        self.assertEqual(self.api.calls, ['createDomain', 'destroyDomain'])
+        self.assertTrue(nr.decode(self.store.record)['restored'])
+
+    def test_server_ambiguous_post_effect_or_no_effect_never_replayed(self):
+        for when in ('before', 'after'):
+            with self.subTest(when=when):
+                self.setUp()
+                self.server_inventory()
+                self.api.fail = ('createDomain', when)
+                for routing in (self.routing, self.make()):
+                    if when == 'after':
+                        routing.registerNative(lambda: True)
+                    else:
+                        with self.assertRaisesRegex(nr.Rejected, 'no-retry'):
+                            routing.registerNative(lambda: True)
+                self.assertEqual(self.api.calls, ['createDomain'])
+
+    def test_full_baseline_drift_or_competing_addition_blocks_adoption(self):
+        for mutation in ('change', 'remove', 'type', 'new-unrelated', 'duplicate',
+                         'second-candidate', 'wildcard', 'payload-extra'):
+            with self.subTest(mutation=mutation):
+                self.setUp()
+                self.server_inventory()
+                call = self.api.call
+                def competing(*args, **kwargs):
+                    call(*args, **kwargs)
+                    if mutation == 'change':
+                        self.api.domains[0]['unknown']['preserve'].append('drift')
+                    elif mutation == 'remove':
+                        self.api.domains.pop(0)
+                    elif mutation == 'type':
+                        self.api.domains[0]['unknown']['preserve'][0] = True
+                    elif mutation == 'payload-extra':
+                        self.api.domains[-1]['unreviewed'] = True
+                    else:
+                        other = copy.deepcopy(self.api.domains[-1])
+                        if mutation != 'duplicate':
+                            other['id'] = 'competing'
+                        if mutation == 'new-unrelated':
+                            other['host'] = 'elsewhere.example.test'
+                        elif mutation == 'wildcard':
+                            other.update(host='*.clicaepede.com.br', wildcard=True)
+                        self.api.domains.append(other)
+                self.api.call = competing
+                for routing in (self.routing, self.make()):
+                    with self.assertRaises(nr.Rejected):
+                        routing.registerNative(lambda: True)
+                self.assertEqual(self.api.calls, ['createDomain'])
+                self.assertIsNone(nr.decode(self.store.record)['actual_id'])
+                with self.assertRaises(nr.Rejected):
+                    self.make().rollbackRoutes(lambda: True)
+                self.assertEqual(self.api.calls, ['createDomain'])
+
+    def test_baseline_drift_after_preparation_before_post_blocks_post(self):
+        self.server_inventory()
+        save = self.store.cas_record
+        def drift(expected, raw):
+            save(expected, raw)
+            if nr.decode(raw)['create_prepared'] and not nr.decode(raw)['create_blocked']:
+                self.api.domains[0]['unknown']['preserve'].append('drift')
+        self.store.cas_record = drift
+        with self.assertRaisesRegex(nr.Rejected, 'domain-baseline-drift'):
+            self.register()
+        self.assertEqual(self.api.calls, [])
+        self.store.cas_record = save
+        with self.assertRaises(nr.Rejected):
+            self.make().registerNative(lambda: True)
+        self.assertEqual(self.api.calls, [])
+
+    def test_prepost_identical_foreign_domain_never_adopted_or_deleted_on_resume(self):
+        save = self.store.cas_record
+        foreign = {**self.routing.requested_domain, 'id': 'foreign-server-id'}
+        def add_after_preparation(expected, raw):
+            save(expected,raw)
+            row = nr.decode(raw)
+            if row['create_prepared'] and not row['create_blocked']:
+                self.api.domains = [copy.deepcopy(foreign)]
+        self.store.cas_record = add_after_preparation
+        with self.assertRaisesRegex(nr.Rejected,'domain-baseline-drift'):
+            self.register()
+        self.store.cas_record = save
+        row = nr.decode(self.store.record)
+        self.assertFalse(row['create_intent'])
+        self.assertTrue(row['create_blocked'])
+        for action in ('register','rollback'):
+            routing = self.make()
+            with self.assertRaises(nr.Rejected):
+                if action=='register':
+                    routing.registerNative(lambda:True)
+                else:
+                    routing.rollbackRoutes(lambda:True)
+        self.assertEqual(self.api.calls,[])
+        self.assertEqual(self.api.domains,[foreign])
+
+    def test_delete_database_success_with_stale_proxy_blocks_rollback_completion(self):
+        self.cut()
+        self.proxy_clean = False
+        with self.assertRaisesRegex(nr.Rejected,'proxy-cleanup-unproven'):
+            self.routing.rollbackRoutes(lambda:True)
+        self.assertEqual(self.api.domains,[])
+        self.assertFalse(nr.decode(self.store.record)['delete_verified'])
+        self.assertFalse(nr.decode(self.store.record)['restored'])
+        self.assertFalse(any(k in nr.decode(self.store.route)['http']['routers'] for k in nr.SELECTORS))
+        self.proxy_clean = True
+        self.make().rollbackRoutes(lambda:True)
+        self.assertEqual(self.api.calls,['createDomain','destroyDomain'])
+        self.assertTrue(nr.decode(self.store.record)['restored'])
+
+    def test_delete_without_actual_proxy_collector_cannot_report_success(self):
+        self.register()
+        self.routing.proxy_cleanup = None
+        with self.assertRaisesRegex(nr.Rejected,'proxy-cleanup-required'):
+            self.routing.rollbackRoutes(lambda:True)
+        self.assertFalse(nr.decode(self.store.record)['restored'])
+
+    def test_schema1_pristine_and_pending_fixed_id_registration(self):
+        for pending in (False,True):
+            with self.subTest(pending=pending):
+                self.setUp()
+                row=nr.decode(self.store.record)
+                row['schema']=1
+                for key in ('requested_domain','actual_id','domain_baseline','create_prepared','create_blocked'):
+                    del row[key]
+                if pending:
+                    row['create_intent']=True
+                    self.api.domains=[copy.deepcopy(self.routing.domain)]
+                self.store.record=nr.encode(row)
+                routing=self.make()
+                routing.registerNative(lambda:True)
+                self.assertTrue(nr.decode(self.store.record)['native_verified'])
+                self.assertEqual(self.api.calls,[] if pending else ['createDomain'])
+    def test_persisted_server_id_never_rebound_to_replacement_before_delete(self):
+        self.server_inventory()
+        self.register()
+        self.api.domains[-1]['id'] = 'replacement'
+        with self.assertRaises(nr.Rejected):
+            self.make().rollbackRoutes(lambda: True)
+        self.assertEqual(self.api.calls, ['createDomain'])
+        self.assertEqual(nr.decode(self.store.record)['actual_id'], self.api.server_id)
+
+    def test_server_delete_ambiguity_uses_actual_id_and_never_reposts(self):
+        for when in ('before', 'after'):
+            with self.subTest(when=when):
+                self.setUp()
+                baseline = self.server_inventory()
+                self.register()
+                self.api.fail = ('destroyDomain', when)
+                for routing in (self.routing, self.make()):
+                    if when == 'after':
+                        routing.rollbackRoutes(lambda: True)
+                    else:
+                        with self.assertRaisesRegex(nr.Rejected, 'no-retry'):
+                            routing.rollbackRoutes(lambda: True)
+                self.assertEqual(self.api.calls, ['createDomain', 'destroyDomain'])
+                self.assertEqual(self.api.domains[:1], baseline)
+
+    def test_schema1_fixed_identity_safety_not_upgraded_to_server_adoption(self):
+        for verified in (False, True):
+            with self.subTest(verified=verified):
+                self.setUp()
+                if verified:
+                    self.register()
+                row = nr.decode(self.store.record)
+                row['schema'] = 1
+                for key in ('requested_domain', 'actual_id', 'domain_baseline'):
+                    del row[key]
+                if not verified:
+                    row['create_intent'] = True  # Old ambiguous intent, no baseline.
+                self.store.record = nr.encode(row)
+                if verified:
+                    self.make().rollbackRoutes(lambda: True)
+                    self.assertEqual(self.api.calls, ['createDomain', 'destroyDomain'])
+                else:
+                    self.api.domains = [{**self.routing.domain, 'id': 'server-new'}]
+                    before = self.store.record
+                    with self.assertRaises(nr.Rejected):
+                        self.make().registerNative(lambda: True)
+                    with self.assertRaises(nr.Rejected):
+                        self.make().rollbackRoutes(lambda: True)
+                    self.assertEqual(self.api.calls, [])
+                    self.assertFalse(nr.decode(before)['native_verified'])
+
+    def test_actual_id_cannot_replace_requested_transaction_identity(self):
+        self.server_inventory()
+        self.register()
+        with self.assertRaisesRegex(nr.Rejected, 'transaction-identity'):
+            nr.Routing(self.api, self.store, self.api.read, domain_id=self.api.server_id,
+                       fence=lambda: True)
 
 
 class PrivateFilesContractTest(unittest.TestCase):

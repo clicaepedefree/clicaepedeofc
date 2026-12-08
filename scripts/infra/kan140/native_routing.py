@@ -42,6 +42,14 @@ listDomains response is a bare list ([] when empty). Supply read_domains using
 the authenticated panel_client.call('listDomains', {}) operation WITHOUT filters,
 an authoritative exhaustive ADMIN read returning full domain definitions.
 No guessed envelopes, private client calls or credentials here.
+New schema-2 journals persist the exhaustive full inventory with create intent
+BEFORE one POST. Installed EasyPanel may replace the requested id with a UUID:
+adopt only one new full definition equal to the request except id, with every
+baseline row unchanged and no other additions or overlapping host/wildcard.
+Persist actual_id before deploy/cut/delete; reconstruction uses the SAME requested
+transaction id and binds the persisted actual id, never a newly observed id.
+Pending intents permit read-only remote reconciliation, NEVER POST replay.
+Schema-1 journals retain fixed-client-id semantics; no inferred ID adoption.
 Do not normalize away routing-affecting fields; unknown matching fields fail
 closed. Confirm installed createDomain does not start CPU workloads and that
 the first deploy generates aliases from registered domains. Neither behavior
@@ -263,10 +271,15 @@ class Routing:
     """
 
     def __init__(self, api, store, read_domains, *, domain_id, fence,
-                 admin_address=None, default_hostname=None):
+                 admin_address=None, default_hostname=None, proxy_cleanup=None):
         self.api, self.store, self.read_domains, self.fence = api, store, read_domains, fence
-        self.domain = panel_client.create_domain_payload(domain_id, certificate_resolver='letsencrypt')
+        self.requested_domain = panel_client.create_domain_payload(domain_id, certificate_resolver='letsencrypt')
+        self.domain = copy.deepcopy(self.requested_domain)
+        require(proxy_cleanup is None or callable(proxy_cleanup), 'proxy-cleanup-callback')
+        self.proxy_cleanup = proxy_cleanup
         self.protected = guards()
+        if self.store.read_record() is not None:
+            self._load()  # Bind only a validated, durably adopted server identity.
 
     def _fenced(self):
         require(self.fence() is True, 'writer-fence-required')
@@ -276,12 +289,45 @@ class Routing:
         raw = self.store.read_record()
         require(raw is not None, 'begin-required')
         row = decode(raw)
-        require(row.get('schema') == 1 and row.get('domain') == self.domain
+        require(type(row.get('schema')) is int and row['schema'] in (1, 2)
                 and row.get('protected') == self.protected, 'transaction-identity')
+        domain = self.requested_domain
+        if row['schema'] == 1:
+            # Legacy intents have no exhaustive baseline: NEVER upgrade/adopt IDs.
+            require(row.get('domain') == domain, 'transaction-identity')
+        else:
+            require(row.get('requested_domain') == self.requested_domain,
+                    'transaction-identity')
+            for flag in ('create_prepared', 'create_blocked', 'create_intent', 'native_verified', 'cut_intent', 'cut_verified',
+                         'external_verified', 'rollback_intent', 'delete_intent',
+                         'delete_verified', 'restored'):
+                require(type(row.get(flag)) is bool, 'journal-state-invalid')
+            require('actual_id' in row and 'domain_baseline' in row, 'journal-state-invalid')
+            require(not row['create_intent'] or row['create_prepared'], 'journal-state-invalid')
+            require(not row['create_blocked'] or (row['create_prepared'] and not row['create_intent']),
+                    'journal-state-invalid')
+            if row['create_prepared']:
+                baseline = self._validate_inventory(row['domain_baseline'])
+                require(self._matching(baseline, self.requested_domain) is None,
+                        'baseline-domain-preexists')
+            else:
+                require(row['domain_baseline'] is None, 'journal-state-invalid')
+            if row['actual_id'] is not None:
+                require(type(row['actual_id']) is str and row['create_intent']
+                        and row['native_verified'], 'journal-state-invalid')
+                domain = panel_client.create_domain_payload(row['actual_id'],
+                                                            certificate_resolver='letsencrypt')
+                require(all(r['id'] != row['actual_id'] for r in baseline),
+                        'baseline-domain-preexists')
+            else:
+                require(not row['native_verified'] and not row['cut_intent']
+                        and not row['delete_intent'], 'journal-state-invalid')
+            require(encode(row.get('domain')) == encode(domain), 'transaction-identity')
         snapshot = decode(row['before_route'].encode('utf-8'))
         require(digest(row['before_route'].encode('utf-8')) == row['before_sha256'],
                 'snapshot-drift')
         validate_route(snapshot, self.protected, legacy=True)
+        self.domain = copy.deepcopy(domain)
         return row, digest(raw)
 
     def _save(self, row, version, **changes):
@@ -290,29 +336,77 @@ class Routing:
         self.store.cas_record(version, encode(updated))
         return self._load()
 
-    def _domains(self):
-        self._fenced()
-        try:
-            rows = self.read_domains()
-        except Exception:
-            raise Rejected('domain-read-unproven') from None
+    @staticmethod
+    def _validate_inventory(rows):
         require(type(rows) is list and len(rows) <= 10000, 'domain-list-shape')
-        seen, matches = set(), []
+        seen = set()
         for row in rows:
             require(type(row) is dict and type(row.get('id')) is str and row['id']
                     and type(row.get('host')) is str and row['host']
                     and type(row.get('wildcard')) is bool and row['id'] not in seen,
                     'domain-list-shape')
             seen.add(row['id'])
+        # Retain every field, including fields on unrelated domains.
+        encode({'domains': rows})
+        return copy.deepcopy(rows)
+
+    def _inventory(self):
+        self._fenced()
+        try:
+            rows = self.read_domains()
+        except Exception:
+            raise Rejected('domain-read-unproven') from None
+        self._fenced()
+        return self._validate_inventory(rows)
+
+    @staticmethod
+    def _matching(rows, domain):
+        matches = []
+        for row in rows:
             host = row['host'].lower().rstrip('.')
             wildcard = row.get('wildcard') is True or host.startswith('*.')
             suffix = host.removeprefix('*.')
             overlaps = host == HOST or (wildcard and (HOST == suffix or HOST.endswith('.' + suffix)))
-            if overlaps or row['id'] == self.domain['id']:
-                require(row == self.domain, 'foreign-or-duplicate-domain')
+            if overlaps or row['id'] == domain['id']:
+                require(encode(row) == encode(domain), 'foreign-or-duplicate-domain')
                 matches.append(row)
         require(len(matches) <= 1, 'foreign-or-duplicate-domain')
         return copy.deepcopy(matches[0]) if matches else None
+
+    @staticmethod
+    def _delta(baseline, rows):
+        current = {r['id']: r for r in rows}
+        require(all(r['id'] in current and encode(current[r['id']]) == encode(r)
+                    for r in baseline), 'domain-baseline-drift')
+        ids = {r['id'] for r in baseline}
+        return [r for r in rows if r['id'] not in ids]
+
+    def _domains(self):
+        record = self.store.read_record()
+        row = self._load()[0] if record is not None else None
+        rows = self._inventory()
+        if row is not None and row['schema'] == 2 and row['actual_id'] is not None:
+            added = self._delta(row['domain_baseline'], rows)
+            require(len(added) <= 1 and all(encode(r) == encode(self.domain) for r in added),
+                    'foreign-or-duplicate-domain')
+        return self._matching(rows, self.domain)
+
+    def _adopt(self, row, version):
+        """Remote reads only; a pending intent can never cause another POST."""
+        if row['schema'] == 2 and row['create_intent'] and row['actual_id'] is None:
+            require(not row['create_blocked'], 'create-blocked-manual-reconcile')
+            rows = self._inventory()
+            added = self._delta(row['domain_baseline'], rows)
+            if not added:
+                return row, version
+            require(len(added) == 1, 'foreign-or-duplicate-domain')
+            candidate = added[0]
+            expected = {**self.requested_domain, 'id': candidate['id']}
+            require(encode(candidate) == encode(expected), 'foreign-or-duplicate-domain')
+            self._matching(rows, expected)
+            row, version = self._save(row, version, actual_id=candidate['id'],
+                                      domain=candidate, native_verified=True)
+        return row, version
 
     def begin(self, expected_route_sha256):
         self._fenced()
@@ -321,7 +415,9 @@ class Routing:
         require(digest(raw) == expected_route_sha256, 'cas-conflict')
         validate_route(decode(raw), self.protected, legacy=True)
         require(self._domains() is None, 'native-domain-preexists')
-        row = {'schema': 1, 'domain': self.domain, 'protected': self.protected,
+        row = {'schema': 2, 'domain': self.domain, 'requested_domain': self.requested_domain,
+               'actual_id': None, 'domain_baseline': None, 'protected': self.protected,
+               'create_prepared': False, 'create_blocked': False,
                'before_route': raw.decode('utf-8'), 'before_sha256': digest(raw),
                'create_intent': False, 'native_verified': False,
                'cut_intent': False, 'cut_verified': False, 'external_verified': False,
@@ -344,9 +440,22 @@ class Routing:
         require(before_deploy_gate() is True, 'before-deploy-gate-required')
         self._fenced()
         validate_route(decode(self.store.read_route()), self.protected, legacy=True)
-        found = self._domains()
         if not row['create_intent']:
+            if row['schema'] == 2:
+                require(not row['create_prepared'] and not row['create_blocked'],
+                        'create-prepared-manual-reconcile-no-retry')
+            baseline = self._inventory()
+            found = self._matching(baseline, self.domain)
             require(found is None, 'native-domain-preexists')
+            if row['schema'] == 2:
+                row, version = self._save(row, version, create_prepared=True, domain_baseline=baseline)
+            try:
+                # Known pre-POST rejection must never later authorize adoption.
+                require(not self._delta(baseline, self._inventory()), 'domain-baseline-drift')
+            except Exception:
+                if row['schema'] == 2:
+                    self._save(row, version, create_blocked=True)
+                raise
             row, version = self._save(row, version, create_intent=True)
             try:
                 self._fenced()
@@ -354,7 +463,10 @@ class Routing:
             except Exception:
                 # Readback, not the acknowledgement, decides whether create won.
                 pass
-            found = self._domains()
+        row, version = self._adopt(row, version)
+        if row['schema'] == 2:
+            require(row['actual_id'] is not None, 'create-needs-reconciliation-no-retry')
+        found = self._domains()
         require(found == self.domain, 'create-needs-reconciliation-no-retry')
         self._save(row, version, native_verified=True)
         return {'phase': 'native-registered-before-deploy', 'external_verified': False}
@@ -419,6 +531,9 @@ class Routing:
         """Rollback-only; fresh full readback evidence, never arbitrary id deletion."""
         row, version = self._load()
         require(row['rollback_intent'], 'rollback-gate-required')
+        row, version = self._adopt(row, version)
+        if row['schema'] == 2 and row['create_intent'] and row['actual_id'] is None:
+            raise Rejected('native-create-outcome-unknown')
         found = self._domains()
         require(found is not None or not row['create_intent'] or row['native_verified']
                 or row['delete_intent'], 'native-create-outcome-unknown')
@@ -435,6 +550,15 @@ class Routing:
             except Exception:
                 pass
         require(self._domains() is None, 'delete-needs-reconciliation-no-retry')
+        if row['create_intent']:
+            # deleteDomain removes its DB row before regenerating proxy files.
+            # Inventory absence alone cannot prove routing cleanup succeeded.
+            require(callable(self.proxy_cleanup), 'proxy-cleanup-required')
+            self._fenced()
+            require(self.proxy_cleanup(copy.deepcopy(self.domain)) is True,
+                    'proxy-cleanup-unproven')
+            self._fenced()
+            require(self._domains() is None, 'native-domain-reappeared')
         self._save(row, version, delete_verified=True, external_verified=False)
 
     def rollbackRoutes(self, managed_quiesced_gate):
