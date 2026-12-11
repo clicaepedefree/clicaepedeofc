@@ -1,0 +1,401 @@
+"""Fixed, read-only Linux adapters. Import never performs I/O.
+
+These observations are not a complete exclusion policy or permission to pause
+anything. An independently supervised operator owns the human/writer contract.
+All errors are static; process arguments and credential-bearing data stay local.
+"""
+from dataclasses import asdict
+try:
+    import grp
+    import pwd
+except ImportError:
+    grp = None
+    pwd = None
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import time
+
+import maintenance_fence as m
+import operational_exclusion as x
+import operational_host as h
+import maintenance_unit_files as unit_files
+from maintenance_timers import TrustedFile
+
+STATE_PROPERTIES = 'Id,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,SubState,MainPID,ControlPID,Job'
+RESTORE_UNITS = tuple(timer[:-6]+'.service' for timer in m.TIMERS) + ('apt-daily.service','apt-daily-upgrade.service')
+
+def signature(info):
+    return tuple(getattr(info, name) for name in ('st_dev', 'st_ino', 'st_mode',
+        'st_uid', 'st_gid', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
+
+
+def read_bounded(path, limit):
+    with open(path, 'rb', buffering=0) as stream:
+        data = stream.read(limit + 1)
+    m.require(len(data) <= limit, 'reader-size-limit')
+    return data
+
+
+def lock_rows(raw):
+    """Preserve blocked waiters too; malformed kernel observations reject."""
+    m.require(type(raw) is bytes and len(raw) <= 2 * 1024 * 1024, 'locks-size')
+    result = []
+    for line in raw.decode('ascii').splitlines():
+        cells = line.split()
+        m.require(len(cells) in (8, 9) and cells[0].endswith(':'), 'locks-shape')
+        blocked = cells[1] == '->'
+        if blocked:
+            cells.pop(1)
+        m.require(len(cells) == 8 and cells[1] in ('FLOCK', 'POSIX', 'OFDLCK', 'LEASE')
+                  and cells[2] in ('ADVISORY', 'MANDATORY', 'ACTIVE', 'BREAKING', 'BREAKER')
+                  and cells[3] in ('READ', 'WRITE', 'UNLCK'), 'locks-shape')
+        device = cells[5].split(':')
+        m.require(len(device) == 3 and cells[4].lstrip('-').isdigit()
+                  and device[2].isdigit(), 'locks-identity')
+        identity = '%x:%x:%d' % (int(device[0], 16), int(device[1], 16), int(device[2]))
+        result.append(dict(kind=cells[1], pid=int(cells[4]), identity=identity,
+                           blocked=blocked, mode=cells[3], start=cells[6], end=cells[7]))
+    return tuple(result)
+
+
+class Readers:
+    def __init__(self, manifest, *, deadline, clock=time.monotonic):
+        m.require(type(manifest) is dict and type(deadline) in (int, float)
+                  and clock() < deadline <= clock() + 900, 'readers-scope')
+        self.manifest = json.loads(m.encode(manifest))
+        self.end, self.clock = deadline, clock
+
+    def boundary(self):
+        m.require(os.name == 'posix' and os.geteuid() == 0 and self.clock() < self.end,
+                  'reader-boundary')
+        if 'apt_sandbox_uid' in self.manifest:
+            account = pwd.getpwnam('_apt')
+            m.require(type(self.manifest['apt_sandbox_uid']) is int and account.pw_uid > 0
+                      and account.pw_uid == self.manifest['apt_sandbox_uid']
+                      and account.pw_shell in ('/bin/false','/usr/sbin/nologin','/sbin/nologin'),
+                      'reader-apt-sandbox-identity')
+        return True
+
+    def source(self, path, limit):
+        self.boundary()
+        m.require(path in self.manifest['files'] and type(limit) is int and 0 < limit <= 65536,
+                  'reader-source-scope')
+        pin = self.manifest['files'][path]
+        m.require(type(pin) is dict and set(pin) == {'sha256','modes'} and m.hex_pin(pin['sha256'])
+                  and type(pin['modes']) is list and pin['modes'], 'reader-source-pin')
+        deadline = min(self.end,time.monotonic()+5)
+        first = unit_files._observe(path,tuple(pin['modes']),limit,deadline)
+        second = unit_files._observe(path,tuple(pin['modes']),limit,deadline)
+        m.require(first == second and m.sha(first[0]) == pin['sha256'], 'reader-source-drift')
+        self.boundary()
+        return TrustedFile(first[0],0,0,first[3])
+
+    def directory(self, path):
+        self.boundary()
+        m.require(path in self.manifest['directory_entries']
+                  and path in self.manifest['directory_metadata'], 'directory-unapproved')
+        target = Path(path)
+        for parent in (target, *target.parents):
+            info = parent.lstat()
+            m.require(stat.S_ISDIR(info.st_mode) and parent.resolve(strict=True) == parent,
+                      'directory-parent')
+            if parent == target:
+                m.require(dict(uid=info.st_uid, gid=info.st_gid, mode=stat.S_IMODE(info.st_mode))
+                          == self.manifest['directory_metadata'][path], 'directory-metadata')
+                if path == '/var/spool/cron/crontabs':
+                    group = grp.getgrgid(997)
+                    m.require(info.st_uid == 0 and info.st_gid == 997
+                              and stat.S_IMODE(info.st_mode) == 0o1730
+                              and group.gr_name == 'crontab' and group.gr_mem == [], 'crontab-policy')
+                else:
+                    m.require(info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
+                              'directory-owner')
+            else:
+                m.require(info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
+                          'directory-parent-owner')
+        before = target.lstat()
+        names = tuple(sorted(os.listdir(target)))
+        m.require(len(names) <= 256 and names == tuple(sorted(os.listdir(target)))
+                  and signature(before) == signature(target.lstat()), 'directory-drift')
+        m.require(names == tuple(self.manifest['directory_entries'][path]), 'directory-list-drift')
+        self.boundary()
+        return names
+
+    def binary(self, path):
+        self.boundary()
+        m.require(path in self.manifest['binaries'], 'binary-unapproved')
+        approved = self.manifest['binaries'][path]
+        invocation = Path(path)
+        target = invocation.resolve(strict=True)
+        m.require(str(target) == approved['target'], 'binary-target')
+        for parent in target.parents:
+            info = parent.lstat()
+            m.require(stat.S_ISDIR(info.st_mode) and parent.resolve(strict=True) == parent
+                      and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
+                      'binary-parent')
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            before = os.fstat(fd)
+            m.require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                      and 0 < before.st_size <= 100 * 1024 * 1024, 'binary-file')
+            with os.fdopen(os.dup(fd), 'rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            result = x.BinaryIdentity(str(target), digest, before.st_uid, before.st_gid,
+                                      stat.S_IMODE(before.st_mode))
+            m.require(asdict(result) == approved
+                      and signature(before) == signature(os.fstat(fd)) == signature(target.lstat())
+                      and invocation.resolve(strict=True) == target, 'binary-drift')
+            self.boundary()
+            return result
+        finally:
+            os.close(fd)
+
+    def flock(self):
+        self.boundary()
+        path = Path('/var/lib/clicaepede/kan133/backup.lock')
+        for parent in path.parents:
+            info = parent.lstat()
+            m.require(stat.S_ISDIR(info.st_mode) and parent.resolve(strict=True) == parent
+                      and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
+                      'lock-parent')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            m.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                      and info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                      'lock-file')
+            identity = '%x:%x:%d' % (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+            m.require(identity == self.manifest['lock_id']
+                      and signature(info) == signature(path.lstat()), 'lock-id-drift')
+            rows = lock_rows(read_bounded('/proc/locks', 2 * 1024 * 1024))
+            held = [row for row in rows if row['identity'] == identity and row['pid'] == os.getpid()
+                    and not row['blocked'] and row['kind'] == 'FLOCK' and row['mode'] == 'WRITE'
+                    and row['start'] == '0' and row['end'] == 'EOF']
+            m.require(len(held) <= 1, 'lock-observation-ambiguous')
+            return x.FlockIdentity(identity, os.getpid(), len(held) == 1)
+        finally:
+            os.close(fd)
+
+    def helper(self, process):
+        self.boundary()
+        expected = self.manifest['shutdown_helper']['identity']
+        m.require(type(process) is h.Process and process.pid == expected['pid'], 'listener-pid')
+        root = Path('/proc') / str(process.pid)
+        def frame():
+            return (read_bounded('/proc/sys/kernel/random/boot_id', 128).decode().strip(),
+                    read_bounded(root/'stat', 65536).rsplit(b')', 1)[1].split()[19].decode(),
+                    tuple(v.decode() for v in read_bounded(root/'cmdline', 65536).split(b'\0') if v),
+                    os.readlink(root/'exe'), read_bounded(root/'cgroup', 65536).decode())
+        before = frame()
+        with open(root/'exe', 'rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        pid_raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
+            '--no-ask-password', 'show', 'unattended-upgrades.service', '-p', 'MainPID', '--value'],
+            timeout=5, stderr=subprocess.DEVNULL)
+        m.require(len(pid_raw) <= 128 and pid_raw.strip().isdigit(), 'listener-unit-pid')
+        result = x.ExistingOSShutdownListener(before[0], process.pid, before[1], before[2],
+            before[3], digest, before[4], int(pid_raw.strip()))
+        m.require(frame() == before and x.p.same(asdict(result), expected)
+                  and (process.start, process.argv, process.exe, process.cgroup) == before[1:],
+                  'listener-identity-drift')
+        self.boundary()
+        return result
+
+    def _show(self, unit, properties):
+        allowed = set(self.manifest['idle_boundary']['job_units']) | set(self.manifest['worker_units']) | set(RESTORE_UNITS)
+        m.require(unit in allowed and properties in ('Job',
+            'ActiveState,SubState,MainPID,Job,Result,ExecMainStatus,NeedDaemonReload', STATE_PROPERTIES), 'show-scope')
+        raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
+            '--no-ask-password', 'show', unit, '--property=' + properties],
+            timeout=5, stderr=subprocess.DEVNULL)
+        m.require(len(raw) <= 16384, 'show-size')
+        result = {}
+        for row in raw.decode('ascii').splitlines():
+            key, separator, value = row.partition('=')
+            m.require(separator == '=' and key in properties.split(',') and key not in result,
+                      'show-shape')
+            result[key] = value
+        m.require(set(result) == set(properties.split(',')), 'show-incomplete')
+        return result
+
+    def state(self, unit):
+        self.boundary()
+        m.require(unit in RESTORE_UNITS, 'restore-state-unit-denied')
+        result = self._show(unit, STATE_PROPERTIES)
+        self.boundary()
+        return result
+
+    def image(self, process):
+        from operational_restore import ProcessImage
+        self.boundary()
+        m.require(type(process) is h.Process, 'process-image-input')
+        root = Path('/proc')/str(process.pid)
+        def frame():
+            values = read_bounded(root/'stat',65536).rsplit(b')',1)[1].split()
+            status = read_bounded(root/'status',65536).decode('ascii')
+            uid_rows = [line.split()[1:] for line in status.splitlines() if line.startswith('Uid:')]
+            m.require(len(uid_rows) == 1 and len(uid_rows[0]) == 4
+                      and all(value.isdigit() for value in uid_rows[0]), 'process-image-uid')
+            uid = int(uid_rows[0][1])
+            return (values[19].decode(),int(values[1]),
+                    tuple(value.decode() for value in read_bounded(root/'cmdline',65536).split(b'\0') if value),
+                    os.readlink(root/'exe'),uid,
+                    read_bounded(root/'cgroup',65536).decode())
+        before = frame()
+        m.require((process.start,process.argv,process.exe,process.cgroup)
+                  == (before[0],before[2],before[3],before[5]), 'process-image-reused')
+        with open(root/'exe','rb') as stream:
+            info = os.fstat(stream.fileno())
+            m.require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 100*1024*1024,
+                      'process-image-size')
+            digest = hashlib.file_digest(stream,'sha256').hexdigest()
+            m.require(signature(info) == signature(os.fstat(stream.fileno())), 'process-image-drift')
+        m.require(frame() == before, 'process-image-exec-changed')
+        self.boundary()
+        return ProcessImage(process.pid,before[0],before[1],before[2],before[3],digest,before[4],before[5])
+
+    def workers(self, units):
+        self.boundary()
+        m.require(type(units) is tuple and units == tuple(self.manifest['worker_units']), 'worker-scope')
+        result = {unit: self._show(unit,
+                  'ActiveState,SubState,MainPID,Job,Result,ExecMainStatus,NeedDaemonReload') for unit in units}
+        self.boundary()
+        return result
+
+    def idle(self):
+        self.boundary()
+        boot = read_bounded('/proc/sys/kernel/random/boot_id', 128).decode().strip()
+        approved = self.manifest['shutdown_helper']['identity']
+        m.require(boot == approved['boot_id'], 'idle-boot-drift')
+        locks = lock_rows(read_bounded('/proc/locks', 2 * 1024 * 1024))
+        paths = self.manifest['idle_boundary']['apt_lock_paths']
+        apt = []
+        for name in paths:
+            path = Path(name)
+            for parent in path.parents:
+                info = parent.lstat()
+                m.require(stat.S_ISDIR(info.st_mode) and parent.resolve(strict=True) == parent
+                          and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
+                          'apt-lock-parent')
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                m.require(not os.path.lexists(path), 'apt-lock-reappeared')
+                apt.append((name, ()))
+                continue
+            m.require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+                      and info.st_nlink == 1 and not info.st_mode & 0o022, 'apt-lock-metadata')
+            identity = '%x:%x:%d' % (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+            holders = tuple(sorted({row['pid'] for row in locks if row['identity'] == identity}))
+            m.require(signature(info) == signature(path.lstat()), 'apt-lock-drift')
+            apt.append((name, holders))
+        jobs = tuple((unit, self._show(unit, 'Job')['Job'])
+                     for unit in self.manifest['idle_boundary']['job_units'])
+        raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
+            '--no-ask-password', 'list-jobs', '--no-legend', '--plain'], timeout=5,
+            stderr=subprocess.DEVNULL)
+        m.require(len(raw) <= 65536, 'job-queue-size')
+        queue = []
+        for row in raw.decode('ascii').splitlines():
+            cells = row.split()
+            m.require(len(cells) == 4 and cells[0].isdigit(), 'job-queue-shape')
+            queue.append((cells[0], cells[1]))
+        processes = h.read_processes()
+        helpers = [proc for proc in processes if proc.pid == approved['pid']]
+        m.require(len(helpers) == 1, 'idle-listener-missing')
+        self.helper(helpers[0])
+        updates, shutdown = [], []
+        for proc in processes:
+            if proc.pid == approved['pid']:
+                continue
+            text = (' '.join(proc.argv) + ' ' + proc.exe).lower()
+            if any(token in text for token in ('/apt-get', '/apt ', '/dpkg', 'apt.systemd.daily',
+                                               'unattended-upgrade')):
+                updates.append((proc.pid, proc.start))
+            if any(token in text for token in ('/shutdown', '/reboot', '/poweroff', '/halt',
+                'systemctl reboot', 'systemctl poweroff', 'systemctl halt')):
+                shutdown.append((proc.pid, proc.start))
+        scheduled_path = Path('/run/systemd/shutdown/scheduled')
+        scheduled = 'PRESENT' if os.path.lexists(scheduled_path) else None
+        m.require(read_bounded('/proc/sys/kernel/random/boot_id', 128).decode().strip() == boot,
+                  'idle-boot-drift')
+        self.boundary()
+        return x.IdleBoundary(boot, time.time_ns(), tuple(apt), jobs, tuple(queue),
+                              tuple(shutdown), scheduled, tuple(updates))
+
+    def supervisor(self, seconds):
+        self.boundary()
+        m.require(type(seconds) is int and seconds in (90, 900), 'supervisor-duration')
+        pid = os.getppid()
+        root = Path('/proc') / str(pid)
+        before = read_bounded(root/'stat', 65536).rsplit(b')', 1)[1].split()[19]
+        argv = tuple(v.decode() for v in read_bounded(root/'cmdline', 65536).split(b'\0') if v)
+        m.require(argv[:5] == ('/usr/bin/timeout', '--signal=TERM', '--kill-after=5s',
+                              str(seconds)+'s', 'python3') and argv[5:7] in (('-B', '-'), ('-B', '-c')),
+                  'outer-supervisor-required')
+        m.require(root.stat().st_uid == 0 and os.readlink(root/'exe') == '/usr/bin/timeout',
+                  'supervisor-identity')
+        with open(root/'exe', 'rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        m.require(digest == self.manifest['binaries']['/usr/bin/timeout']['sha256']
+                  and os.getppid() == pid
+                  and before == read_bounded(root/'stat', 65536).rsplit(b')', 1)[1].split()[19],
+                  'supervisor-drift')
+        self.boundary()
+        return True
+
+    def quiet_processes(self, processes, states, pins):
+        """Quiet-window observation only; NOT a postcommit restore classifier."""
+        return self.actors(processes,states,pins,admitted=())
+
+    def actors(self, processes, states, pins, *, admitted=()):
+        """Check every actor; admitted identities must come from Classifier.
+
+        This low-level observation is not self-authenticating authorization.
+        The composition supplies only freshly source-attributed activities.
+        """
+        self.boundary()
+        m.require(type(pins) is h.HostPins
+                  and x.p.same(pins.units, self.manifest['host_unit_pins'])
+                  and x.p.same(pins.sources, self.manifest['host_source_pins'])
+                  and type(processes) is tuple and len(processes) <= 8192
+                  and type(states) is dict and set(states) == set(h.HOST_UNITS+h.HOST_JOBS),
+                  'actor-input-scope')
+        m.require(type(admitted) is tuple and all(type(proc) is h.Process and proc in processes
+                  for proc in admitted) and len({proc.pid for proc in admitted}) == len(admitted),
+                  'actor-admission-shape')
+        helper_pid = self.manifest['shutdown_helper']['identity']['pid']
+        listener = [proc for proc in processes if proc.pid == helper_pid]
+        m.require(len(listener) == 1, 'actor-listener-missing')
+        self.helper(listener[0])
+        cron_pid = states['cron.service'].get('MainPID')
+        for proc in processes:
+            m.require(type(proc) is h.Process, 'actor-process-type')
+            text = (' '.join(proc.argv) + ' ' + proc.exe).lower()
+            m.require(not ('prune' in text and any(token in text for token in ('docker', 'containerd'))),
+                      'actor-queued-prune')
+            if proc.pid != helper_pid:
+                m.require(proc in admitted or not any(token in text for token in ('/apt-get', '/apt ', '/dpkg',
+                          'apt.systemd.daily', 'unattended-upgrade')), 'actor-updater-active')
+            if '/cron.service' in proc.cgroup:
+                m.require(str(proc.pid) == cron_pid and Path(proc.exe).name == 'cron',
+                          'actor-admitted-cron-job')
+            command = Path(proc.argv[0]).name if proc.argv else ''
+            if command in ('docker', 'docker-compose', 'ctr', 'nerdctl', 'crontab') and proc not in admitted:
+                # Only a subprocess of this exact supervised observer is allowed.
+                pid, start, visited = proc.pid, proc.start, set()
+                while pid != os.getpid():
+                    m.require(pid > 1 and pid not in visited and len(visited) < 64,
+                              'actor-foreign-client')
+                    visited.add(pid)
+                    raw = read_bounded(Path('/proc')/str(pid)/'stat', 65536)
+                    fields = raw.rsplit(b')', 1)[1].split()
+                    if pid == proc.pid:
+                        m.require(fields[19].decode() == start, 'actor-client-reused')
+                    pid = int(fields[1])
+        self.boundary()
+        return True

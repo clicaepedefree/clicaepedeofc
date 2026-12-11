@@ -1,0 +1,307 @@
+"""EXPLICIT OFFLINE SYNTHETIC integration, not Linux/production safety proof.
+
+No SSH, live services, kernel locks, root
+files or production readers execute. Real Scheduling/BootstrapReadCheck,
+Classifier, MaintenanceExercise, HostScheduling, Exclusion and TwoPhaseRelease
+share the existing SyntheticFixture's in-memory transports and persistence.
+Run: python -B -m unittest operational_schedule_test
+"""
+import copy
+from contextlib import ExitStack
+from dataclasses import asdict, replace
+import os
+import time
+import unittest
+from unittest.mock import patch
+
+from operational_exercise_test import SyntheticFixture
+import maintenance_fence as m
+from maintenance_timers import TrustedFile
+import operational_exercise as e
+import operational_host as h
+import operational_exclusion as x
+import operational_restore as r
+from operational_schedule import Scheduling
+
+
+class SyntheticWorld:
+    """Mutable observations, never an unconditional authorization gate."""
+
+    def __init__(self):
+        self.boot = 'explicit-synthetic-boot'
+        self.apps = tuple(u[:-6] + '.service' for u in m.TIMERS)
+        self.disabled = ('kan135-billing.service', 'kan135-billing.timer',
+                         'kan135-whatsapp.service', 'kan135-whatsapp.timer')
+        self.images, self.work, self.actor_reads = {}, {}, []
+        self.source_reads, self.busy_reads, self.ticks = [], [], []
+        self.launch, self.checkpoint_race, self.injected = None, False, False
+        self.f = f = SyntheticFixture(manifest_setup=self.manifest_setup)
+        self.states = {u: dict(Id=u, LoadState='loaded', FragmentPath=self.fragment(u),
+            DropInPaths='', NeedDaemonReload='no', ActiveState='inactive', SubState='dead',
+            MainPID='0', ControlPID='0', Job='0', Result='success', ExecMainStatus='0')
+            for u in self.apps + self.disabled}
+        for u in h.HOST_JOBS:
+            f.rows[u].update(Id=u, LoadState='loaded', FragmentPath=self.fragment(u),
+                             DropInPaths='', ControlPID='0')
+        f.rows['cron.service']['MainPID'] = '42'
+        self.cron_pids = [42]
+        f.original_rows = copy.deepcopy(f.rows)
+        scheduling = self.scheduling = Scheduling(f.scope, f.fx.manifest,
+            f.scope.pins.policy_sha256, f.lock, self, self.inventory,
+            supervision_check=f.supervision_check, clock=f.clock, deadline=999)
+        f.bootstrap = scheduling.bootstrap
+        f.host.check = f.bootstrap.host_policy
+        f.hj.check = f.rj.check = f.bootstrap.journal_policy
+        f.evo.fence = f.bootstrap.evo_policy
+        f.admin_store.bootstrap = f.bootstrap
+        f.host.inventory = f.exclusion.inventory = self.inventory
+        f.host.process_contract = f.exclusion.process_contract = scheduling.actor_contract
+        f.exclusion.source = self.source
+        f.exclusion.directories = self.directory
+        f.exclusion.binary = self.binary
+        f.exclusion.idle_boundary = self.idle
+        f.exclusion.flock = self.flock
+        original_runner, original_timer = f.host.runner, f.timer_runner
+        original_sleep, original_hit = f.sleep, f.hit
+
+        def host_runner(verb, unit):
+            if unit == 'cron.service':
+                f.rows[unit]['MainPID'] = '0' if verb == 'stop' else '43'
+                self.cron_pids.append(int(f.rows[unit]['MainPID']))
+            original_runner(verb, unit)
+
+        def timer_runner(verb, unit):
+            original_timer(verb, unit)
+            if unit == m.TIMERS[0] and self.launch:
+                assert not f.lock.held()
+                if not self.checkpoint_race:
+                    self.dispatch(self.launch)
+
+        def hit(phase):
+            original_hit(phase)
+            if (phase == 'lock' and self.checkpoint_race and not self.injected
+                    and ('start', m.TIMERS[0]) in f.commands):
+                self.dispatch(self.launch)
+
+        def sleep(seconds):
+            original_sleep(seconds)
+            if self.work:
+                assert not f.lock.held(), 'jobs must drain outside backup.lock'
+                self.ticks.append((f.now, f.lock.held()))
+                for unit in tuple(self.work):
+                    self.work[unit] -= 1
+                    if self.work[unit] == 0:
+                        self.state(unit).update(ActiveState='inactive', SubState='dead',
+                                                MainPID='0', Job='0')
+                        del self.work[unit]
+                        self.images.pop(900, None)
+
+        f.host.runner, f.timer_runner, f.hit, f.sleep = host_runner, timer_runner, hit, sleep
+        f.host.sleep = f.admin_store.sleep = sleep
+        scheduling.bind_host(f.host)
+        f.exercise = f.make()
+        scheduling.bind_exercise(f.exercise)
+
+    @staticmethod
+    def fragment(unit):
+        return ('/etc/systemd/system/' if unit.startswith('kan')
+                else '/usr/lib/systemd/system/') + unit
+
+    def manifest_setup(self, fx):
+        fx.manifest.update(no_signal_human_window=True, no_shutdown_human_window=True,
+            shutdown_helper=dict(mode='LOADED_IDENTITY', identity=dict(boot_id=self.boot)),
+            idle_boundary=dict(apt_lock_paths=['/var/lib/dpkg/lock'],
+                job_units=list(h.HOST_UNITS + h.HOST_JOBS + self.apps + self.disabled)))
+        self.binaries = {'/usr/bin/python3': fx.binary,
+            '/usr/bin/dash': x.BinaryIdentity('/usr/bin/dash', '8'*64, 0, 0, 0o755),
+            r.APT_HELPER: x.BinaryIdentity(r.APT_HELPER, '9'*64, 0, 0, 0o755)}
+        for unit, profiles in r.PROFILES.items():
+            paths = [self.fragment(unit)] + [script for _, _, script in profiles if script]
+            for path in paths:
+                fx.files[path] = TrustedFile(('EXPLICIT synthetic source: '+path).encode(), 0, 0, 0o644)
+        fx.manifest['files'] = {p: dict(sha256=m.sha(v.data), modes=[v.mode])
+                                for p, v in fx.files.items()}
+        fx.manifest['binaries'] = {p: asdict(v) for p, v in self.binaries.items()}
+
+    def source(self, path, limit):
+        assert limit == 65536
+        self.source_reads.append(path)
+        return self.f.fx.files[path]
+
+    def directory(self, path):
+        assert path in self.f.fx.manifest['directory_entries']
+        return tuple(self.f.fx.manifest['directory_entries'][path])
+
+    def binary(self, path):
+        return self.binaries[path]
+
+    def flock(self):
+        return x.FlockIdentity(self.f.scope.pins.lock_id, os.getpid(), self.f.lock.held())
+
+    def helper(self, proc):
+        raise AssertionError('no shutdown listener in this explicit synthetic world')
+
+    def state(self, unit):
+        return self.states[unit] if unit in self.states else self.f.rows[unit]
+
+    def image(self, proc):
+        value = self.images[proc.pid]
+        assert (value.start, value.argv, value.exe, value.cgroup) == (
+            proc.start, proc.argv, proc.exe, proc.cgroup)
+        return value
+
+    def processes(self):
+        result = []
+        pid = int(self.f.rows['cron.service']['MainPID'])
+        if pid:
+            result.append(h.Process(pid, str(1000+pid), ('/usr/sbin/cron', '-f'),
+                                    '/usr/sbin/cron', '0::/system.slice/cron.service'))
+        result.extend(h.Process(v.pid, v.start, v.argv, v.exe, v.cgroup)
+                      for v in self.images.values())
+        return tuple(result)
+
+    def inventory(self):
+        return dict(units=self.f.scope.host_pins.units, sources=self.f.scope.host_pins.sources,
+                    states=copy.deepcopy(self.f.rows), processes=self.processes())
+
+    def actors(self, processes, rows, pins, *, admitted):
+        assert pins == self.f.scope.host_pins
+        assert processes == self.processes()
+        assert rows == self.f.rows
+        cron = tuple(p for p in processes if p.cgroup == '0::/system.slice/cron.service')
+        valid_cron = all(p.pid == int(rows['cron.service']['MainPID'])
+            and p.start == str(1000+p.pid) and p.argv == ('/usr/sbin/cron', '-f')
+            and p.exe == '/usr/sbin/cron' for p in cron)
+        self.actor_reads.append((self.f.lock.held(), processes, admitted))
+        # App root trust comes ONLY from the real Classifier's admitted set.
+        return valid_cron and set(processes) == set(cron + admitted)
+
+    def idle(self):
+        scope = self.f.fx.manifest['idle_boundary']
+        jobs = tuple((u, self.state(u)['Job']) for u in scope['job_units'])
+        updates = tuple((p.pid, p.start) for p in self.processes()
+                        if '/apt-get' in p.exe)
+        return x.IdleBoundary(self.boot, time.time_ns(),
+            tuple((p, ()) for p in scope['apt_lock_paths']), jobs,
+            tuple((job, u) for u, job in jobs if job not in ('', '0')),
+            (), None, updates)
+
+    def dispatch(self, mode):
+        assert not self.injected
+        self.injected = True
+        unit = self.apps[0]
+        self.work[unit] = 2
+        if mode == 'queued':
+            self.state(unit)['Job'] = '23'
+            self.scheduling.bootstrap.host_policy(self.f.scope.host_pins)
+            return
+        argv, binary, _ = r.PROFILES[unit][0]
+        pin = self.binaries[binary]
+        exe, sha = pin.target, pin.sha256
+        if mode == 'foreign':
+            sha = '0'*64
+        elif mode == 'updater':
+            argv, exe = ('/usr/bin/apt-get', 'upgrade'), '/usr/bin/apt-get'
+        elif mode == 'prune':
+            argv, exe = ('/usr/bin/docker', 'system', 'prune'), '/usr/bin/docker'
+        self.images[900] = r.ProcessImage(900, '1900', 1, argv, exe, sha, 0,
+                                         '0::/system.slice/'+unit)
+        self.state(unit).update(ActiveState='active', SubState='running', MainPID='900')
+        self.scheduling.bootstrap.host_policy(self.f.scope.host_pins)
+
+    def release_read(self):
+        if self.work:
+            self.busy_reads.append(self.f.lock.held())
+            raise m.Rejected('service-not-idle')
+        return self.f.harness.timers.snapshot()
+
+    def run(self):
+        self.f.exercise.release_bindings = replace(self.f.exercise.release_bindings,
+                                                  timers_read=self.release_read)
+        return self.f.exercise.run()
+
+
+class SchedulingIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        guards = ExitStack()
+        self.addCleanup(guards.close)
+        for target in ('builtins.open', 'os.open', 'subprocess.Popen', 'socket.socket'):
+            guards.enter_context(patch(target, side_effect=AssertionError('offline only: '+target)))
+
+    def completed(self, world):
+        f = world.f
+        self.assertIs(type(world.run()), m.SuccessProof)
+        self.assertEqual(f.exercise.phase, 'completed')
+        self.assertIs(world.scheduling.host, f.host)
+        self.assertIs(world.scheduling.release(), f.exercise.release)
+        self.assertFalse(world.scheduling.check.failed)
+        self.assertEqual(world.cron_pids, [42, 0, 43])
+        self.assertEqual(f.rows['cron.service']['MainPID'], '43')
+        self.assertEqual(f.harness.timers.states, f.original_timers)
+        self.assertEqual(f.host_journal.value['stage'], 'restored')
+        self.assertEqual(f.release_journal.value['stage'], 'released')
+        self.assertIsNone(f.evo_state.entry)
+        self.assertNotIn(m.GUARD, f.harness.store.files)
+        self.assertFalse(f.lock.held())
+        self.assertEqual(len(f.commands), len(set(f.commands)))
+        self.assertEqual(len(world.idle().unit_jobs), 16)
+
+    def test_combined_real_binding_completes_and_cannot_replay(self):
+        world = SyntheticWorld()
+        self.completed(world)
+        self.assertTrue(world.actor_reads)
+        before = copy.deepcopy((world.f.commands, world.f.events))
+        with self.assertRaisesRegex(m.Rejected, 'manual-reconcile'):
+            world.f.exercise.run()
+        self.assertEqual(before, (world.f.commands, world.f.events))
+
+    def test_pinned_application_root_drains_outside_lock(self):
+        world = SyntheticWorld()
+        world.launch = 'app'
+        self.completed(world)
+        self.assertEqual(world.busy_reads, [False, False])
+        self.assertEqual(len(world.ticks), 2)
+        self.assertTrue(any(admitted for _, _, admitted in world.actor_reads))
+        script = r.PROFILES[world.apps[0]][0][2]
+        self.assertIn(script, world.source_reads)
+        self.assertIn(world.fragment(world.apps[0]), world.source_reads)
+
+    def test_legitimate_queued_application_is_attributed_and_drained(self):
+        world = SyntheticWorld()
+        world.launch = 'queued'
+        self.completed(world)
+        self.assertEqual(world.busy_reads, [False, False])
+        self.assertEqual(len(world.ticks), 2)
+        self.assertFalse(any(admitted for _, _, admitted in world.actor_reads))
+        self.assertIn(world.fragment(world.apps[0]), world.source_reads)
+
+    def test_postcommit_checkpoint_race_waits_after_releasing_lock(self):
+        world = SyntheticWorld()
+        world.launch, world.checkpoint_race = 'app', True
+        self.completed(world)
+        self.assertTrue(world.injected)
+        self.assertEqual(world.busy_reads, [True, False])
+        self.assertTrue(any(held and admitted for held, _, admitted in world.actor_reads))
+        self.assertTrue(all(not held for _, held in world.ticks))
+
+    def test_foreign_image_updater_and_prune_poison_without_effect_replay(self):
+        for mode in ('foreign', 'updater', 'prune'):
+            with self.subTest(mode=mode):
+                world = SyntheticWorld()
+                world.launch = mode
+                with self.assertRaisesRegex(m.Rejected, 'manual-reconcile'):
+                    world.run()
+                f = world.f
+                self.assertTrue(world.injected)
+                self.assertTrue(f.exercise.failed and f.bootstrap.poisoned)
+                self.assertFalse(f.lock.held())
+                self.assertNotIn(('start', 'cron.service'), f.commands)
+                self.assertEqual(f.commands.count(('start', m.TIMERS[0])), 1)
+                before = copy.deepcopy((f.commands, f.events, f.delete_attempts))
+                with self.assertRaisesRegex(m.Rejected, 'manual-reconcile'):
+                    f.exercise.run()
+                self.assertEqual(before, (f.commands, f.events, f.delete_attempts))
+
+
+if __name__ == '__main__':
+    unittest.main()

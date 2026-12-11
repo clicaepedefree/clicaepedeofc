@@ -1,0 +1,127 @@
+"""Offline adapter tests; subprocess observations below are explicit doubles."""
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import maintenance_fence as m
+import operational_readers as r
+
+
+class ReaderTests(unittest.TestCase):
+    def setUp(self):
+        self.manifest = dict(worker_units=['kan135-whatsapp.service', 'kan135-billing.service'],
+                             idle_boundary=dict(job_units=['apt-daily.service']))
+        self.reader = r.Readers(self.manifest, deadline=200, clock=lambda: 100)
+
+    def test_kernel_locks_include_waiters(self):
+        rows = r.lock_rows(b'21: FLOCK ADVISORY WRITE 42 08:01:1088876 0 EOF\n'
+                           b'21: -> FLOCK ADVISORY WRITE 43 08:01:1088876 0 EOF\n')
+        self.assertEqual([row['blocked'] for row in rows], [False, True])
+        self.assertEqual(rows[0]['identity'], '8:1:1088876')
+        self.assertEqual(rows[1]['pid'], 43)
+
+    def test_empty_locks_is_not_parse_failure(self):
+        self.assertEqual(r.lock_rows(b''), ())
+
+    def test_ofd_unknown_pid_retained(self):
+        row, = r.lock_rows(b'1: OFDLCK ADVISORY WRITE -1 00:ff:7 0 10\n')
+        self.assertEqual(row['pid'], -1)
+
+    def test_malformed_locks_reject(self):
+        for value in (b'bad', b'1: FLOCK ADVISORY WRITE nope 08:01:7 0 EOF',
+                      b'1: -> -> FLOCK ADVISORY WRITE 1 08:01:7 0 EOF'):
+            with self.subTest(value=value), self.assertRaises((m.Rejected, ValueError)):
+                r.lock_rows(value)
+
+    def test_lock_output_bounded(self):
+        with self.assertRaisesRegex(m.Rejected, 'locks-size'):
+            r.lock_rows(b'x'*(2*1024*1024+1))
+
+    def test_proc_reads_cannot_expand_without_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'fixture'
+            path.write_bytes(b'12345')
+            self.assertEqual(r.read_bounded(path, 5), b'12345')
+            with self.assertRaisesRegex(m.Rejected, 'size-limit'):
+                r.read_bounded(path, 4)
+
+    def test_deadline_rejected_at_construction(self):
+        with self.assertRaisesRegex(m.Rejected, 'readers-scope'):
+            r.Readers({}, deadline=100, clock=lambda: 100)
+
+    def test_worker_unit_scope_fixed(self):
+        with patch.object(self.reader, 'boundary', return_value=True):
+            with self.assertRaisesRegex(m.Rejected, 'worker-scope'):
+                self.reader.workers(('foreign.service',))
+
+    def test_worker_returns_observed_rows_without_granting_authority(self):
+        props = b'ActiveState=active\nSubState=running\nMainPID=17\nJob=23\nResult=success\nExecMainStatus=0\nNeedDaemonReload=no\n'
+        with patch.object(self.reader, 'boundary', return_value=True), patch.object(
+                r.subprocess, 'check_output', return_value=props) as command:
+            rows = self.reader.workers(tuple(self.manifest['worker_units']))
+            self.assertEqual(rows['kan135-whatsapp.service']['MainPID'], '17')
+            self.assertEqual(rows['kan135-whatsapp.service']['Job'], '23')
+            self.assertEqual(command.call_count, 2)
+            for call in command.call_args_list:
+                self.assertEqual(call.kwargs['timeout'], 5)
+                self.assertEqual(call.args[0][4], 'show')
+
+    def test_show_duplicate_and_incomplete_reject(self):
+        for raw in (b'Job=\nJob=\n', b'', b'Foreign=x\n'):
+            with patch.object(r.subprocess, 'check_output', return_value=raw):
+                with self.assertRaises(m.Rejected):
+                    self.reader._show('apt-daily.service', 'Job')
+
+    def test_manifest_is_copied(self):
+        self.manifest['worker_units'].append('foreign.service')
+        self.assertNotIn('foreign.service', self.reader.manifest['worker_units'])
+
+    def actor_fixture(self):
+        self.reader.manifest.update(host_unit_pins=[['unit', 'a'*64]],
+            host_source_pins=[['/source', 'b'*64]], shutdown_helper=dict(identity=dict(pid=716)))
+        pins = r.h.HostPins('c'*64, (('unit', 'a'*64),), (('/source', 'b'*64),))
+        rows = {name: dict(MainPID='42' if name == 'cron.service' else '0')
+                for name in r.h.HOST_UNITS+r.h.HOST_JOBS}
+        helper = r.h.Process(716, '100', ('/usr/bin/python3', 'unattended-upgrade-shutdown'),
+                             '/usr/bin/python3.12 (deleted)', '/system.slice/unattended-upgrades.service')
+        return pins, rows, helper
+
+    def test_quiet_cron_listener_observation(self):
+        pins, rows, helper = self.actor_fixture()
+        cron = r.h.Process(42, '200', ('/usr/sbin/cron',), '/usr/sbin/cron', '/system.slice/cron.service')
+        with patch.object(self.reader, 'boundary', return_value=True), patch.object(self.reader, 'helper'):
+            self.assertTrue(self.reader.quiet_processes((helper, cron), rows, pins))
+
+    def test_queued_prune_rejects_even_inside_sleep_shell(self):
+        pins, rows, helper = self.actor_fixture()
+        shell = r.h.Process(43, '200', ('/bin/sh', '-c', 'sleep 90; /usr/bin/docker image prune'),
+                             '/bin/sh', '/system.slice/cron.service')
+        with patch.object(self.reader, 'boundary', return_value=True), patch.object(self.reader, 'helper'):
+            with self.assertRaisesRegex(m.Rejected, 'queued-prune'):
+                self.reader.quiet_processes((helper, shell), rows, pins)
+
+    def test_foreign_docker_client_rejects(self):
+        pins, rows, helper = self.actor_fixture()
+        client = r.h.Process(987654, '100', ('/usr/bin/docker', 'ps'), '/usr/bin/docker', '/user.slice')
+        raw = b'987654 (docker) ' + (' '.join(['S', '1']+['0']*17+['100'])).encode()
+        with patch.object(self.reader, 'boundary', return_value=True), patch.object(self.reader, 'helper'), patch.object(r, 'read_bounded', return_value=raw):
+            with self.assertRaisesRegex(m.Rejected, 'foreign-client'):
+                self.reader.quiet_processes((helper, client), rows, pins)
+
+    def test_admitted_cron_child_rejects(self):
+        pins, rows, helper = self.actor_fixture()
+        child = r.h.Process(43, '200', ('/usr/bin/sleep', '20'), '/usr/bin/sleep', '/system.slice/cron.service')
+        with patch.object(self.reader, 'boundary', return_value=True), patch.object(self.reader, 'helper'):
+            with self.assertRaisesRegex(m.Rejected, 'admitted-cron-job'):
+                self.reader.quiet_processes((helper, child), rows, pins)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows rejection contract')
+    def test_windows_cannot_claim_linux_boundary(self):
+        with self.assertRaisesRegex(m.Rejected, 'reader-boundary'):
+            self.reader.boundary()
+
+
+if __name__ == '__main__':
+    unittest.main()

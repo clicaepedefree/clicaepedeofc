@@ -1,5 +1,97 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Retomada integrada dos agendamentos - 11/12/2026
+
+PR189 esta mergeado; a biblioteca exata de 25 fontes foi instalada separadamente
+e os oito mounts foram preparados. Nao repetir instalacao/staging como substituto
+do ensaio. Ainda nao houve migracao, publicacao de ownership ou Compose ativo.
+
+Os componentes operacionais agora estao compostos em `operational_schedule`:
+
+- `Readers`: fontes root autenticadas, binarios, diretorios, processos, locks,
+  filas, identidades de executaveis e supervisor real, sem efeitos no import.
+- `Classifier`: atribui jobs ao timer originalmente ativo e autorizado pelo
+  progresso da mesma transacao; verifica unidade/script, argv, executavel/hash,
+  UID, cgroup e cadeia completa de descendencia. Fila sem PID exige correlacao
+  exata do job no systemd. Nomes de unidade/cgroup sozinhos nao autorizam trabalho.
+- `BootstrapReadCheck`: valida origem, janela/contrato, pins, observacoes frescas
+  e progresso ordenado da retomada. Observa tambem os seis servicos do aplicativo,
+  nao apenas APT/cron. Nao reentra nos journals protegidos nem no Exclusion.
+- `Environment`: liga esses leitores ao backup.lock verdadeiro, HostScheduling,
+  seis SystemdTimers, stores root/CAS, proxy realmente carregado, NativeProbe,
+  conclusao independente e MaintenanceExercise. Nao fornece um caminho de corte.
+
+### Sequencia e limites
+
+O chamador deve autenticar o PanelClient por loopback, fornecer manifesto revisado,
+janela humana exclusiva NOVA e GNU timeout externo de ate 900 segundos. Segredos
+ficam em memoria/stdin; nao usar argv/env, repositorio ou recibos para credenciais.
+
+`Environment.preflight()` e somente leitura: nao adquire backup.lock, cria diretorios
+ou inicia/para servicos. O login/logout administrativo do chamador e um efeito de
+autenticacao separado. `Environment.build()` usa brevemente a lock para preparar
+o diretorio privado de journal e construir os adaptadores com gates verdadeiros.
+`build()` nao e um ensaio nem para a Evolution. `exercise.run()` e explicito,
+single-use e requer a janela aprovada; nao chamar por import, cron ou deploy.
+
+O ensaio pausa cron e os dois timers APT, arma guardas DENY-ONLY pertencentes ao
+nonce e pausa os seis timers do aplicativo. Criacao E remocao de guardas aguardam
+convergencia de routers/middleware exatos carregados, com limite e sem repetir
+escrita ambigua. Uma frame final deve provar as duas guardas ausentes antes de
+liberar a lock e restaurar agendamentos. Nao altera dados, rotas canonicas,
+controller, dominios, ownership, numero pareado ou configuracoes do bot.
+
+Iniciar timers somente FORA da backup.lock e apenas se estavam ativos originalmente.
+Nunca habilitar unidades nem iniciar billing/WhatsApp. O progresso exige prefixo
+ordenado, intent da proxima unidade, original persistido igual ao original em
+memoria e estagios consistentes; `released` com intent pendente e invalido.
+
+Jobs Persistent autorizados podem executar e terminar fora da lock. Apos conclusao
+comprovada e remocao das duas guardas, jobs do aplicativo, devidamente atribuidos,
+podem ser observados durante checkpoints do journal. Esses checkpoints NAO sao
+uma promessa de intervalo sem jobs. APT e escritores desconhecidos continuam
+proibidos sob a lock; antes do commit nao ha excecao de trabalho agendado.
+
+APT possui perfis separados para ExecStartPre (`apt-helper wait-online`) e o script
+`apt.systemd.daily update/install`. As raizes devem ser UID0. Descendentes APT
+podem usar somente o UID nao interativo `_apt` aprovado no manifesto, com mapeamento
+NSS revalidado; a excecao nao se aplica a raizes nem a jobs do aplicativo.
+Prune nunca e admitido. Mudanca de fonte/binario, ator nao explicado ou resultado
+ambiguo bloqueia e preserva journals para reconciliacao, sem replay/limpeza.
+
+O helper de shutdown existente continua sendo ator explicitamente confiavel sob
+o contrato que exclui comprometimento root/daemon. Boot/PID/start/argv/cgroup,
+MainPID e hash do FD executavel devem conferir. Bytes/integridade do script ja
+carregado continuam UNPROVEN; nao reiniciar o helper para esconder essa limitacao.
+
+### Prova de conclusao
+
+`Completion` compara IDs e FullSpec dos tres servicos originais, fixture ainda
+desabilitada, source inline exato, rotas/guards estaticos e sessao aberta com
+webhook/respostas a chamadas desligados. Versao de servico e task podem mudar em
+um backup normal, mas identidade/especificacao nao. A prova e vinculada ao nonce,
+Verification completa, scope NO_DATA_CUT e pins; o recibo duravel e lido por um
+leitor root independente, valido tambem fora da lock. Nao ligar esse leitor ao
+JsonJournal.read protegido, que requer a lock e causaria um ciclo na retomada.
+
+Esta conclusao NAO comprova integridade profunda dos dados nem migracao. Bot,
+worker e respostas a chamadas devem continuar OFF; nenhum envio/QR/logout do
+WhatsApp faz parte do ensaio. O app na Vercel e o Supabase permanecem inalterados.
+
+### Validacao desta entrega
+
+Testes combinados executam Scheduling, Bootstrap, Classifier, HostScheduling,
+Fence, Exclusion e TwoPhaseRelease sobre transportes/persistencia explicitamente
+sinteticos. Cobrem execucao/filas legitimamente retomadas, drenagem fora da lock,
+job surgindo no checkpoint, mudanca de PID do cron, atores estrangeiros, prune e
+rejeicao sem replay. Os testes sao descobertos pelo CI existente, sem nova agenda.
+
+Uma pre-checagem REAL do Environment concluiu em 11/12: 67 fontes, seis timers e
+16 unidades de jobs observadas, fixture desabilitada e bot/chamadas pausados.
+Nao houve arming/pausa/corte. A saida e `observed`, `approval=false`; esse resultado
+nao substitui o ensaio completo com nova janela e revisao do executor congelado.
+Nao mover a KAN-140 para Teste/Done por testes sinteticos ou por esse preflight.
+
 ## Retomada operacional e correcoes de dominio - 07/12/2026
 
 PR188 foi mergeado em97594c7b5fb38b171fdf8b20018b56c820d2e614. A biblioteca
