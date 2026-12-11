@@ -1,0 +1,186 @@
+"""Read-only attribution of jobs released by this maintenance transaction.
+
+No queued/running work is authorized merely by its name or cgroup. The active
+timer must occur in the same durable restore context. Unit/source pins and the
+actual root process image/argv authenticate execution; descendants must form a
+complete ancestry chain back to that root. Root/OS compromise is outside the
+explicit operator contract. No service actions, imports with effects or retries.
+"""
+from dataclasses import dataclass
+import json
+from pathlib import PurePosixPath
+
+import maintenance_fence as m
+from maintenance_timers import TrustedFile
+import operational_bootstrap as b
+import operational_host as h
+import operational_exclusion as x
+
+
+@dataclass(frozen=True)
+class ProcessImage:
+    pid: int
+    start: str
+    ppid: int
+    argv: tuple
+    exe: str
+    sha256: str
+    uid: int
+    cgroup: str
+
+
+APP = '/opt/clicaepede/kan133/'
+SCHEDULER = '/opt/clicaepede/kan135/scheduler.py'
+APT = '/usr/lib/apt/apt.systemd.daily'
+APT_HELPER = '/usr/lib/apt/apt-helper'
+PROFILES = {
+    'kan133-backup.service': ((('/usr/bin/python3', APP+'backup.py', 'backup'), '/usr/bin/python3', APP+'backup.py'),),
+    'kan133-recover.service': ((('/usr/bin/python3', APP+'backup.py', 'recover'), '/usr/bin/python3', APP+'backup.py'),),
+    'kan133-monitor.service': ((('/usr/bin/python3', APP+'monitor.py'), '/usr/bin/python3', APP+'monitor.py'),),
+    'kan133-retention.service': ((('/usr/bin/python3', APP+'retention.py', '--apply'), '/usr/bin/python3', APP+'retention.py'),),
+    'kan135-monitor.service': ((('/usr/bin/python3', '-B', SCHEDULER, 'monitor'), '/usr/bin/python3', SCHEDULER),),
+    'kan135-retry.service': ((('/usr/bin/python3', '-B', SCHEDULER, 'retry'), '/usr/bin/python3', SCHEDULER),),
+    'apt-daily.service': (((APT_HELPER, 'wait-online'), APT_HELPER, None),
+                          (('/bin/sh', APT, 'update'), '/usr/bin/dash', APT)),
+    'apt-daily-upgrade.service': (((APT_HELPER, 'wait-online'), APT_HELPER, None),
+                                  (('/bin/sh', APT, 'install'), '/usr/bin/dash', APT)),
+}
+ALLOWED = tuple((unit, unit[:-8]+'.timer') for unit in PROFILES)
+BUSY = (('active','running'), ('activating','start'), ('activating','start-pre'),
+        ('activating','start-post'), ('deactivating','stop'), ('deactivating','stop-post'))
+
+
+def unit_member(proc, unit):
+    for line in proc.cgroup.splitlines():
+        cells = line.split(':', 2)
+        m.require(len(cells) == 3, 'restore-cgroup-shape')
+        path = cells[2]
+        prefix = '/system.slice/'+unit
+        if path == prefix or path.startswith(prefix+'/'):
+            return True
+    return False
+
+
+class Classifier:
+    def __init__(self, manifest, *, source_reader, state_reader, image_reader,
+                 actor_contract, boundary):
+        m.require(type(manifest) is dict and all(callable(c) for c in
+                  (source_reader,state_reader,image_reader,actor_contract,boundary)), 'restore-bindings')
+        self.manifest = json.loads(m.encode(manifest))
+        self.source, self.state, self.image = source_reader, state_reader, image_reader
+        self.actors, self.boundary = actor_contract, boundary
+
+    def _file(self, path):
+        pin = self.manifest['files'].get(path)
+        m.require(type(pin) is dict and set(pin) == {'sha256','modes'}, 'restore-source-unapproved')
+        item = self.source(path,65536)
+        m.require(type(item) is TrustedFile and item.uid == item.gid == 0
+                  and item.mode in pin['modes'] and type(item.data) is bytes
+                  and 0 < len(item.data) <= 65536 and m.sha(item.data) == pin['sha256'],
+                  'restore-source-drift')
+
+    def _state(self, unit):
+        row = self.state(unit)
+        fragment = ('/etc/systemd/system/' if unit.startswith('kan') else '/usr/lib/systemd/system/')+unit
+        m.require(type(row) is dict and row.get('Id') == unit and row.get('LoadState') == 'loaded'
+                  and row.get('FragmentPath') == fragment and row.get('DropInPaths') == ''
+                  and row.get('NeedDaemonReload') == 'no', 'restore-unit-source')
+        self._file(fragment)
+        for name in ('MainPID','ControlPID'):
+            m.require(type(row.get(name)) is str and row[name].isascii() and row[name].isdigit(),
+                      'restore-unit-pid')
+        m.require(type(row.get('Job')) is str and (row['Job'] == '' or row['Job'].isascii()
+                  and row['Job'].isdigit()), 'restore-unit-job')
+        return row
+
+    def _image(self, proc):
+        value = self.image(proc)
+        m.require(type(value) is ProcessImage and value.pid == proc.pid and value.start == proc.start
+                  and value.argv == proc.argv and value.exe == proc.exe and value.cgroup == proc.cgroup
+                  and type(value.ppid) is int and value.ppid > 0
+                  and type(value.uid) is int and value.uid >= 0
+                  and m.hex_pin(value.sha256), 'restore-process-image')
+        return value
+
+    def _root(self, unit, proc, image):
+        m.require(image.uid == 0, 'restore-root-uid')
+        profiles = [profile for profile in PROFILES[unit] if image.argv == profile[0]]
+        m.require(len(profiles) == 1, 'restore-root-command')
+        _, binary, script = profiles[0]
+        pin = self.manifest['binaries'].get(binary)
+        m.require(type(pin) is dict and image.exe == pin.get('target')
+                  and image.sha256 == pin.get('sha256') and pin.get('uid') == pin.get('gid') == 0
+                  and pin.get('mode') in (0o700,0o755), 'restore-root-binary')
+        if script is not None:
+            self._file(script)
+
+    def classify(self, context, processes, rows, frame):
+        m.require(self.boundary() is True and type(context) is b.RestoreContext
+                  and type(context.proof) is m.SuccessProof
+                  and type(context.proof.verification) is m.Verification
+                  and context.proof.verification.owner == self.manifest['owner']
+                  and context.proof.verification.writer_scope_sha256 == self.manifest['writer_scope_sha256']
+                  and type(context.allowed_pairs) is tuple
+                  and len(set(context.allowed_pairs)) == len(context.allowed_pairs)
+                  and all(pair in ALLOWED for pair in context.allowed_pairs)
+                  and type(processes) is tuple and len(processes) <= 8192
+                  and type(frame) is x.IdleBoundary, 'restore-context-required')
+        by_pid = {proc.pid:proc for proc in processes}
+        m.require(len(by_pid) == len(processes) and all(type(proc) is h.Process for proc in processes),
+                  'restore-process-snapshot')
+        observed_jobs = dict(frame.unit_jobs)
+        m.require(type(frame.unit_jobs) is tuple and len(observed_jobs) == len(frame.unit_jobs)
+                  and type(frame.systemd_jobs) is tuple, 'restore-job-frame')
+        admitted, pairs = [], []
+        for unit, timer in context.allowed_pairs:
+            m.require(unit in self.manifest['idle_boundary']['job_units'], 'restore-job-observation-scope')
+            state = self._state(unit)
+            m.require(observed_jobs.get(unit) == state['Job'], 'restore-job-observation-drift')
+            members = tuple(proc for proc in processes if unit_member(proc,unit))
+            active = state['ActiveState'],state['SubState']
+            root_ids = {int(state[name]) for name in ('MainPID','ControlPID') if state[name] != '0'}
+            queued = state['Job'] not in ('','0')
+            matching_queue = tuple(row for row in frame.systemd_jobs if row[1] == unit)
+            m.require(matching_queue == ((state['Job'],unit),) if queued else matching_queue == (),
+                      'restore-systemd-job-attribution')
+            if active == ('inactive','dead') and not queued and not root_ids and not members:
+                continue
+            m.require(active in BUSY or active == ('inactive','dead') and queued,
+                      'restore-job-state')
+            m.require(all(pid in by_pid and by_pid[pid] in members for pid in root_ids),
+                      'restore-job-root-missing')
+            m.require(root_ids or queued and not members, 'restore-unattributed-members')
+            images = {proc.pid:self._image(proc) for proc in members}
+            for pid in root_ids:
+                self._root(unit,by_pid[pid],images[pid])
+            for proc in members:
+                uid = images[proc.pid].uid
+                m.require(uid == 0 or unit.startswith('apt-') and type(self.manifest.get('apt_sandbox_uid')) is int
+                          and self.manifest['apt_sandbox_uid'] > 0 and uid == self.manifest['apt_sandbox_uid'],
+                          'restore-descendant-uid')
+                current, visited = proc.pid, set()
+                while current not in root_ids:
+                    m.require(current in images and current not in visited and len(visited) < 128,
+                              'restore-descendant-not-attributed')
+                    visited.add(current)
+                    current = images[current].ppid
+                text = (' '.join(proc.argv)+' '+proc.exe).lower()
+                m.require(not ('prune' in text and any(token in text for token in ('docker','containerd'))),
+                          'restore-prune-never-authorized')
+            m.require(self._state(unit) == state, 'restore-unit-observation-changed')
+            admitted.extend(members)
+            pairs.append((unit,timer))
+        m.require(self.boundary() is True, 'restore-boundary')
+        return b.PersistentActivities(context.proof,tuple(admitted),tuple(pairs))
+
+    def process_contract(self, processes, rows, pins, *, context=None, held=True, frame=None):
+        admitted = ()
+        if context is not None:
+            m.require(frame is not None, 'restore-idle-frame-required')
+            result = self.classify(context,processes,rows,frame)
+            m.require(not held or all(unit.startswith('kan') for unit,_ in result.unit_pairs),
+                      'restore-os-writer-under-lock')
+            admitted = result.processes
+        m.require(self.actors(processes,rows,pins,admitted=admitted) is True,
+                  'restore-actor-contract')
+        return True

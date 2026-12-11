@@ -138,6 +138,25 @@ def cleanup_resource(docker, row, identity, save):
     save()
 
 
+def pending_owned_tasks(docker, service_ids, owner):
+    pending = []
+    for cid in docker.run('container', 'ls', '--all', '--quiet', '--no-trunc').decode().split():
+        try:
+            item = docker.inspect('container', cid)
+        except RuntimeError as exc:
+            # Swarm can remove a task between listing and inspecting it.
+            if str(exc) != 'docker-command-failed':
+                raise
+            current = docker.run('container', 'ls', '--all', '--quiet', '--no-trunc').decode().split()
+            require(cid not in current, 'task-inspect-failed-container-still-present')
+            continue
+        labels = item['Config']['Labels'] or {}
+        if labels.get('com.docker.swarm.service.id') in service_ids:
+            require(labels.get(LABEL) == owner, 'foreign-task-during-cleanup')
+            pending.append(cid)
+    return pending
+
+
 def run(args):
     global SAFE_PHASE
     require(sys.platform == 'linux' and os.geteuid() == 0, 'linux-root-required')
@@ -484,13 +503,8 @@ def run(args):
             if kind == 'container':
                 try:
                     while True:
-                        pending = []
-                        for cid in docker.run('container', 'ls', '--all', '--quiet', '--no-trunc').decode().split():
-                            item = docker.inspect('container', cid)
-                            sids = {r['pin']['id'] for r in resources if r['kind'] == 'service' and 'pin' in r}
-                            if item['Config']['Labels'].get('com.docker.swarm.service.id') in sids:
-                                require(item['Config']['Labels'].get(LABEL) == token, 'foreign-task-during-cleanup')
-                                pending.append(cid)
+                        sids = {r['pin']['id'] for r in resources if r['kind'] == 'service' and 'pin' in r}
+                        pending = pending_owned_tasks(docker, sids, token)
                         if not pending:
                             break
                         require(time.monotonic() < docker.end - 5, 'task-cleanup-timeout')
