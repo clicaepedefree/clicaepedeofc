@@ -10,9 +10,11 @@ import copy
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 import os
+from pathlib import Path
+from types import SimpleNamespace
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from operational_exercise_test import SyntheticFixture
 import maintenance_fence as m
@@ -21,7 +23,8 @@ import operational_exercise as e
 import operational_host as h
 import operational_exclusion as x
 import operational_restore as r
-from operational_schedule import Scheduling
+from operational_schedule import Environment, Scheduling
+import operational_schedule as schedule
 
 
 class SyntheticWorld:
@@ -245,6 +248,44 @@ class SchedulingIntegrationTests(unittest.TestCase):
         self.assertFalse(f.lock.held())
         self.assertEqual(len(f.commands), len(set(f.commands)))
         self.assertEqual(len(world.idle().unit_jobs), 16)
+
+    def test_concrete_environment_build_preserves_reader_object_and_callable_contracts(self):
+        # Real build and constructors; only host I/O, persistence setup and
+        # approval callbacks are synthetic. This does not authorize live gates.
+        world = SyntheticWorld()
+        f = world.f
+        world.scheduling.host = world.scheduling.exercise = None
+        world.workers = Mock(return_value=())
+        env = object.__new__(Environment)
+        env.backup = Mock()
+        env.runtime = SimpleNamespace(ROOT=Path('/etc/clicaepede/kan140'))
+        env.api, env.proxy = f.fx.api, f.fx.proxy
+        env.proxy.loaded_config = schedule.proxy.DockerLoadedConfig(None)
+        env.manifest, env.scope, env.lock = f.fx.manifest, f.scope, f.lock
+        env.scheduling, env.readers = world.scheduling, world
+        env.clock, env.end = f.clock, 999
+        env.exercise = env.exclusion = None
+        env.complete = Mock()
+        env.boundary = Mock(return_value=True)
+        env.static_panel = Mock(return_value=True)
+        env._journal_directory = Mock()
+        env.full_gate = Mock(return_value=True)
+        env.evidence_bytes = Mock(side_effect=AssertionError('No real filesystem reads'))
+        snapshot = f.harness.timers.snapshot()
+        production_read = SimpleNamespace(read=Mock(return_value=snapshot))
+        with patch.object(schedule.timers, 'ProductionRead', return_value=production_read), \
+                patch.object(schedule.maintenance_store.Files, '__init__',
+                             lambda store, check: setattr(store, 'fence', check)):
+            exercise = env.build()
+        self.assertIs(type(exercise), e.MaintenanceExercise)
+        self.assertIs(type(exercise.fence.timers), schedule.timers.SystemdTimers)
+        self.assertIs(exercise.fence.timers.reader, production_read)
+        self.assertIs(env.exclusion.timers, production_read.read)
+        self.assertIs(exercise.release_bindings.timers_read, production_read.read)
+        self.assertEqual(exercise.fence.timers.snapshot(), snapshot)
+        production_read.read.assert_called_once_with()
+        self.assertIs(world.scheduling.exercise, exercise)
+        self.assertFalse(f.lock.held())
 
     def test_combined_real_binding_completes_and_cannot_replay(self):
         world = SyntheticWorld()

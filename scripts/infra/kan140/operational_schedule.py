@@ -255,8 +255,9 @@ class Environment:
             guards = e.ConvergentStore(store,boot,path=m.GUARD,loaded_absence=self.guard_snapshot,
                                        proxy_id=proxy_id,wait_seconds=60)
             runner = timers.FixedSystemctlRunner()
-            reader = timers.ProductionRead(runner,UnitFiles()).read
-            timer_control = timers.SystemdTimers(reader,runner,self.scope.pins.timer_sha256,self.full_gate)
+            production_read = timers.ProductionRead(runner,UnitFiles())
+            reader = production_read.read
+            timer_control = timers.SystemdTimers(production_read,runner,self.scope.pins.timer_sha256,self.full_gate)
             self.exclusion = x.Exclusion(self.manifest,self.scope.pins.policy_sha256,pins=self.scope.pins,
                 host_pins=self.scope.host_pins,source_reader=self.readers.source,
                 directory_reader=self.readers.directory,binary_reader=self.readers.binary,lock=self.lock,
