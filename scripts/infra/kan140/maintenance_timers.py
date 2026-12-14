@@ -124,7 +124,7 @@ class TrustedFile:
     mode: int = 0o644
 
 
-def _properties(raw, unit):
+def _properties(raw, unit, capture=False):
     require(type(raw) is bytes and 0 < len(raw) <= MAX_OUTPUT, 'show-size')
     try:
         lines = raw.decode('ascii').splitlines()
@@ -141,17 +141,25 @@ def _properties(raw, unit):
     require(required <= result.keys(), 'show-missing')
     require(result['Id'] == unit and result['Names'] == unit and
             result['LoadState'] == 'loaded' and
-            result['NeedDaemonReload'] == 'no' and
-            result['Job'] in ('', '0'), 'unit-unsafe')
+            result['NeedDaemonReload'] == 'no', 'unit-unsafe')
+    require(result['Job'] in ('', '0') or
+            (capture and re.fullmatch(r'[1-9][0-9]{0,19}', result['Job']) is not None),
+            'unit-unsafe')
     require(result['UnitFileState'] in ('enabled', 'disabled', 'static'),
             'unit-enabled-state')
     active = result['ActiveState'], result['SubState']
     if unit.endswith('.timer'):
-        require(active in (('active', 'waiting'), ('inactive', 'dead')),
+        require(active in (('active', 'waiting'), ('inactive', 'dead')) or
+                (capture and active == ('active', 'running')),
                 'timer-not-stable')
         require(result['Triggers'] == unit[:-6] + '.service', 'timer-trigger')
     else:
-        require(active == ('inactive', 'dead') and result['Result'] == 'success'
+        busy = (('active', 'running'), ('active', 'exited'),
+                ('activating', 'start'), ('activating', 'start-pre'),
+                ('activating', 'start-post'), ('deactivating', 'stop'),
+                ('deactivating', 'stop-post'))
+        require((active == ('inactive', 'dead') or (capture and active in busy))
+                and result['Result'] == 'success'
                 and result['ExecMainStatus'] == '0' and result['Triggers'] == '',
                 'service-not-idle')
     return result
@@ -159,6 +167,7 @@ def _properties(raw, unit):
 
 class ProductionRead:
     """Authoritative systemctl show plus explicitly trusted bounded file reader."""
+    PREPARATION_PROTOCOL = 2
 
     def __init__(self, inspect, trusted_file_reader):
         self.inspect = inspect
@@ -175,9 +184,21 @@ class ProductionRead:
         return (path, sha(item.data), item.uid, item.gid, item.mode), item.data
 
     def read(self):
+        return self._read(capture=False)
+
+    def capture(self):
+        """Observe real scheduling flags, allowing known busy/queued app work.
+
+        This is NOT a quietness or writer authorization proof. WhatsApp remains
+        strictly off/idle; callers must independently classify all observed work.
+        """
+        return self._read(capture=True)
+
+    def _read(self, capture):
         units = {}
         for unit in UNITS:
-            row = _properties(self.inspect('show', unit), unit)
+            row = _properties(self.inspect('show', unit), unit,
+                              capture=capture and unit not in PAIRS[-1])
             fragment = '/etc/systemd/system/' + unit
             require(row['FragmentPath'] == fragment, 'fragment-path')
             paths = row['DropInPaths'].split(' ') if row['DropInPaths'] else []
@@ -214,8 +235,14 @@ class ProductionRead:
         for timer, service in PAIRS[:-1]:
             pin = sha(encode({'schema': 1, 'units': [units[timer][1], units[service][1]],
                               'configs': configs, 'whatsapp': whatsapp}))
+            timer_row, service_row = units[timer][0], units[service][0]
+            idle = (timer_row['Job'] in ('', '0')
+                    and timer_row['SubState'] != 'running'
+                    and service_row['Job'] in ('', '0')
+                    and (service_row['ActiveState'], service_row['SubState'])
+                    == ('inactive', 'dead'))
             states.append(TimerState(timer, pin,
-                                     units[timer][0]['ActiveState'] == 'active', True))
+                                     timer_row['ActiveState'] == 'active', idle))
         return TimerSnapshot(tuple(states), True, True)
 
 

@@ -73,11 +73,13 @@ class PersistentActivities:
 
 
 class BootstrapReadCheck:
+    PREPARATION_PROTOCOL = 2
     OPERATIONS = ('host-policy', 'host-journal', 'host-pause', 'evo-guard')
 
     def __init__(self, scope: ExerciseScope, manifest: dict, approved_sha256: str,
                  *, lock: h.SharedLock, bindings: ReadBindings, original_states: tuple,
-                 boot_id: str, deadline: float, clock=time.monotonic, read_seconds=5):
+                 boot_id: str, deadline: float, clock=time.monotonic, read_seconds=5,
+                 preparation_check=None):
         m.require(type(scope) is ExerciseScope and scope.scope == x.EXERCISE_SCOPE
                   and type(manifest) is dict and m.hex_pin(approved_sha256)
                   and m.sha(m.encode(manifest)) == approved_sha256
@@ -138,6 +140,9 @@ class BootstrapReadCheck:
         self.failed = self.running = False
         self.host = self.release = None
         self.until = deadline
+        m.require(preparation_check is None or callable(preparation_check),
+                  'bootstrap-preparation-binding')
+        self.preparation_check = preparation_check
         # Only source and boundary methods use these attributes; no Exclusion
         # object or owned-guard callback is constructed or consulted.
         self.source = lambda *a: self._read(bindings.source_reader, *a)
@@ -430,6 +435,9 @@ class BootstrapReadCheck:
             host, release = self._instances()
             context = self._context(host, release)
             m.require(held or context is not None, 'bootstrap-outside-commit-required')
+            if self.preparation_check is not None:
+                m.require(self._read(self.preparation_check, scope, host, release) is True,
+                          'bootstrap-preparation-unproven')
             x.Exclusion._sources(self)
             self._host_frame(host, context, held)
             self._boundary(held)

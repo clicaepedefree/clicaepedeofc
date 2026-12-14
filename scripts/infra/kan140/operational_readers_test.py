@@ -110,6 +110,33 @@ class ReaderTests(unittest.TestCase):
             with self.assertRaisesRegex(m.Rejected, 'foreign-client'):
                 self.reader.quiet_processes((helper, client), rows, pins)
 
+    def test_unclassified_application_command_outside_service_cgroup_rejects(self):
+        pins, rows, helper = self.actor_fixture()
+        for script in ('/opt/clicaepede/kan133/backup.py', '/opt/clicaepede/kan133/monitor.py',
+                       '/opt/clicaepede/kan133/retention.py', '/opt/clicaepede/kan135/scheduler.py'):
+            writer = r.h.Process(90, '200', ('/usr/bin/python3', script, 'backup'),
+                                 '/usr/bin/python3', '/system.slice/foreign.service')
+            with self.subTest(script=script), patch.object(self.reader, 'boundary', return_value=True), \
+                    patch.object(self.reader, 'helper'):
+                with self.assertRaisesRegex(m.Rejected, 'unclassified-application-writer'):
+                    self.reader.actors((helper, writer), rows, pins)
+
+    def test_shell_with_unclassified_application_command_also_rejects(self):
+        pins, rows, helper = self.actor_fixture()
+        writer = r.h.Process(90, '200', ('/bin/sh', '-c',
+            'sleep 30; python3 /opt/clicaepede/kan133/backup.py backup'),
+            '/bin/sh', '/system.slice/foreign.service')
+        with patch.object(self.reader, 'boundary', return_value=True), patch.object(self.reader, 'helper'):
+            with self.assertRaisesRegex(m.Rejected, 'unclassified-application-writer'):
+                self.reader.actors((helper, writer), rows, pins)
+
+    def test_freshly_classified_application_command_is_not_blocked_by_actor_filter(self):
+        pins, rows, helper = self.actor_fixture()
+        writer = r.h.Process(90, '200', ('/usr/bin/python3', '/opt/clicaepede/kan133/backup.py', 'backup'),
+                             '/usr/bin/python3', '/system.slice/kan133-backup.service')
+        with patch.object(self.reader, 'boundary', return_value=True), patch.object(self.reader, 'helper'):
+            self.assertTrue(self.reader.actors((helper, writer), rows, pins, admitted=(writer,)))
+
     def test_admitted_cron_child_rejects(self):
         pins, rows, helper = self.actor_fixture()
         child = r.h.Process(43, '200', ('/usr/bin/sleep', '20'), '/usr/bin/sleep', '/system.slice/cron.service')

@@ -353,6 +353,63 @@ class ProductionReadTests(unittest.TestCase):
                     m._properties(raw, m.ALLOWED_TIMERS[0])
 
 
+class CaptureTests(unittest.TestCase):
+    def test_busy_queued_and_running_are_honest_without_changing_pins(self):
+        for changes in (dict(ActiveState='active', SubState='running'),
+                        dict(ActiveState='active', SubState='exited'),
+                        dict(ActiveState='activating', SubState='start-pre'),
+                        dict(ActiveState='deactivating', SubState='stop'),
+                        dict(Job='73')):
+            with self.subTest(changes=changes):
+                host = Host()
+                host.rows[m.PAIRS[0][1]].update(changes)
+                snap = host.reader.capture()
+                self.assertTrue(snap.states[0].active)
+                self.assertFalse(snap.states[0].idle)
+                self.assertTrue(all(s.idle for s in snap.states[1:]))
+                self.assertEqual(tuple((s.name, s.pin) for s in snap.states), host.approved)
+                with self.assertRaises(m.Rejected):
+                    host.reader.read()
+                self.assertEqual(host.commands, [])
+
+    def test_running_timer_and_inactive_timer_with_queued_service(self):
+        host = Host()
+        host.rows[m.ALLOWED_TIMERS[0]]['SubState'] = 'running'
+        host.set_active(m.ALLOWED_TIMERS[1], False)
+        host.rows[m.PAIRS[1][1]]['Job'] = '91'
+        snap = host.reader.capture()
+        self.assertTrue(snap.states[0].active)
+        self.assertFalse(snap.states[0].idle)
+        self.assertFalse(snap.states[1].active)
+        self.assertFalse(snap.states[1].idle)
+        with self.assertRaises(m.Rejected):
+            host.reader.read()
+
+    def test_capture_keeps_whatsapp_metadata_sources_and_failure_checks_strict(self):
+        mutations = (
+            lambda h: h.rows[m.PAIRS[-1][1]].update(Job='12'),
+            lambda h: h.rows[m.PAIRS[-1][1]].update(ActiveState='active', SubState='running'),
+            lambda h: h.set_active(m.WHATSAPP, True),
+            lambda h: h.rows[m.WHATSAPP].update(UnitFileState='enabled'),
+            lambda h: h.rows[m.PAIRS[0][1]].update(Result='exit-code'),
+            lambda h: h.rows[m.PAIRS[0][1]].update(ExecMainStatus='1'),
+            lambda h: h.rows[m.PAIRS[0][1]].update(ActiveState='failed', SubState='failed'),
+            lambda h: h.rows[m.ALLOWED_TIMERS[0]].update(Job='unknown'),
+            lambda h: h.rows[m.ALLOWED_TIMERS[0]].update(Names='alias.timer'),
+            lambda h: h.rows[m.ALLOWED_TIMERS[0]].update(NeedDaemonReload='yes'),
+            lambda h: h.rows[m.ALLOWED_TIMERS[0]].update(FragmentPath='/usr/lib/untrusted'),
+            lambda h: h.files.update({m.CONFIGS[1]: m.TrustedFile(
+                b'{"whatsapp_enabled":true}', mode=0o600)}),
+            lambda h: h.files.update({m.CONFIGS[0]: m.TrustedFile(b'{}', uid=1000)}),
+        )
+        for mutate in mutations:
+            host = Host()
+            mutate(host)
+            with self.assertRaises(m.Rejected):
+                host.reader.capture()
+            self.assertEqual(host.commands, [])
+
+
 class RunnerTests(unittest.TestCase):
     def test_arbitrary_commands_and_service_mutations_never_spawn(self):
         runner = m.FixedSystemctlRunner()

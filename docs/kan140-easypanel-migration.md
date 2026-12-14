@@ -1,6 +1,67 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## KAN-162: preparacao antes da manutencao - 14/12/2026
+
+A observacao de 11/12 encontrou `bootstrap-queued-job` durante a construcao:
+os seis timers ainda estavam ativos e quatro deles disparam a cada minuto.
+A janela humana exclusiva nao interrompe o systemd. Nao repetir o executor
+antigo, ignorar a fila, alterar frequencias ou afirmar que uma pausa ocorreu.
+
+O caminho versionado agora e `maintenance_entry.run_environment(env, mode=...)`.
+Os componentes exigem o mesmo protocolo PREP2 antes de construir bindings ou
+parar timers. Isso detecta overlays antigos/incompletos, nao substitui pins e
+revisao dos bytes. Reempacotar todas as dependencias modificadas; nao reaproveitar
+os launchers privados189/191 nem apenas sobrepor os oito modulos antigos.
+O modo padrao `Preflight` apenas observa. `Execute` exige confirmacao booleana
+de uma NOVA janela exclusiva e bindings root sob supervisor externo; chama
+`Environment.execute()`, nao o antigo `build().run()` isolado.
+
+1. `Environment.prepare()` captura estados reais dos seis timers e de cron/APT,
+   boot, owner, pins e escopo. A captura separa agendamento de ociosidade:
+   `ProductionRead.capture()` pode observar trabalho existente; `read()` continua
+   exigindo ociosidade e nao foi flexibilizado para as gates de manutencao.
+2. `Preparation` registra original, intent e confirmacao em
+   `/etc/clicaepede/kan140/scheduler-preparation.json`, root0600, com CAS,
+   fsync e diretorio privado. A backup.lock so cobre escritas curtas do journal.
+   Cada CAS autentica elegibilidade antes/depois de adquirir a lock; gates de
+   arquivo usam uma autorizacao local de ate5s, vinculada ao nonce/pins/manifesto,
+   thread, caminho fixo e epoca da lock. Ela expira no finally, antes do unlock,
+   e nunca autoriza STOP, drenagem, Fence ou corte de dados. Cada acao seguinte
+   volta a exigir a checagem completa; timeout apos publicar e ambiguo, nao retry.
+   STOP dos seis timers e espera por jobs acontecem FORA dessa lock, uma tentativa
+   por unidade. Nunca parar servicos ou cancelar jobs. Falha ambigua interrompe.
+3. Trabalho existente precisa de atribuicao por fontes/unidade, executavel/hash,
+   argv, UID, cgroup, ancestrais e fila real. O contexto PREP nao e SuccessProof
+   nem autorizacao de corte. Comandos conhecidos do app fora da admissao sao
+   rejeitados mesmo em cgroup estrangeiro; prune/APT/atores desconhecidos bloqueiam.
+4. Somente apos drenagem e leitura estrita, `Prepared` referencia os bytes/revisao
+   do journal. Essa dataclass nao autoriza nada sozinha: cada uso autentica o
+   registro persistido e os pins/boot/owner, sem rebasing dos estados originais.
+5. O preflight estrito e o build exigem essa prova; depois vem a pausa do host e
+   `Fence.arm_prepared()`. Schema2 preserva a referencia PREP e os flags originais
+   na guarda, Exclusion e TwoPhaseRelease. A fotografia atual toda inativa nao
+   substitui a origem. O caminho schema1 legado fica separado.
+6. Apos conclusao independente e remocao carregada das duas guardas, retomam apenas
+   os originalmente ativos, fora da lock. O final compara os nove dispatchers
+   com o original duravel. Billing, WhatsApp e respostas a chamadas ficam OFF.
+
+`maintenance_attempted` e marcado antes do primeiro STOP PREP, mesmo se build ou
+exercise.run nao forem alcancados. Journal iniciado ou tentativa parcial exige
+reconciliacao manual. O boundary versionado retorna erro redigido e locais de
+codigo, nunca mensagens/payloads/credenciais. Nao adota journals, repete mutacoes,
+apaga evidencias ou improvisa recuperacao. O journal PREP preparado permanece
+imutavel; os journals de host/release e o recibo final provam a retomada.
+
+Os testes combinados verificam os controladores reais sobre I/O explicitamente
+sintetico: fila entre captura e STOP, drenagem fora da lock, originais inativos,
+tamper e restauracao dos nove dispatchers. CI tambem testa o CAS root0600 em
+diretorio temporario Linux. Isso NAO substitui o ensaio real na VPS com fontes
+mergeadas/pins revisados, nova janela e verificacao final independente. Nenhum
+novo teste na VPS, envio WhatsApp ou aceite de migracao e implicito neste PR.
+
 ## Retomada integrada dos agendamentos - 11/12/2026
+
+Nota historica: a sequencia desta secao foi substituida pelo PREP da KAN-162 acima.
 
 PR189 esta mergeado; a biblioteca exata de 25 fontes foi instalada separadamente
 e os oito mounts foram preparados. Nao repetir instalacao/staging como substituto

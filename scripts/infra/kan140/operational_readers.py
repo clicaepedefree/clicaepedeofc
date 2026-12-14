@@ -63,6 +63,7 @@ def lock_rows(raw):
 
 
 class Readers:
+    PREPARATION_PROTOCOL = 2
     def __init__(self, manifest, *, deadline, clock=time.monotonic):
         m.require(type(manifest) is dict and type(deadline) in (int, float)
                   and clock() < deadline <= clock() + 900, 'readers-scope')
@@ -373,9 +374,14 @@ class Readers:
         m.require(len(listener) == 1, 'actor-listener-missing')
         self.helper(listener[0])
         cron_pid = states['cron.service'].get('MainPID')
+        application_scripts = ('/opt/clicaepede/kan133/backup.py',
+            '/opt/clicaepede/kan133/monitor.py', '/opt/clicaepede/kan133/retention.py',
+            '/opt/clicaepede/kan135/scheduler.py')
         for proc in processes:
             m.require(type(proc) is h.Process, 'actor-process-type')
             text = (' '.join(proc.argv) + ' ' + proc.exe).lower()
+            m.require(proc in admitted or not any(path in text for path in application_scripts),
+                      'actor-unclassified-application-writer')
             m.require(not ('prune' in text and any(token in text for token in ('docker', 'containerd'))),
                       'actor-queued-prune')
             if proc.pid != helper_pid:

@@ -73,8 +73,18 @@ class Scheduling:
 
 
 class Environment:
+    @staticmethod
+    def _runtime_protocol():
+        # Reject old partial overlays before a PREP STOP or any native binding.
+        # This is interface compatibility, never source approval or exclusion.
+        m.require(all(getattr(kind, 'PREPARATION_PROTOCOL', None) == 2 for kind in
+                  (m.Fence, timers.ProductionRead, h.SharedLock, b.BootstrapReadCheck,
+                   x.Exclusion, e.MaintenanceExercise, e.TwoPhaseRelease, Readers, Classifier)),
+                  'prepared-runtime-protocol-mismatch')
+
     def __init__(self, backup, runtime, api, manifest, approved_sha256, *, admin_address,
                  default_hostname, deadline, clock=time.monotonic):
+        self._runtime_protocol()
         m.require(type(manifest) is dict and m.sha(m.encode(manifest)) == approved_sha256
                   and manifest.get('exercise_scope') == x.EXERCISE_SCOPE
                   and manifest.get('panel_source_kind') == 'fixture'
@@ -104,6 +114,69 @@ class Environment:
         self.complete = completion.Completion(self.docker,runtime,api,self.evidence_bytes,
             owner=self.scope.owner,source_sha256=manifest['panel_source_sha256'],deadline_check=self.boundary)
         self.exclusion,self.exercise = None,None
+        self.require_preparation = True
+        self.prepared = self.preparation = self.preparation_runtime = None
+        self.maintenance_attempted = False
+        self.phase = 'new'
+
+    def prepare(self):
+        self._runtime_protocol()
+        from operational_preparation import Preparation
+        from operational_preparation_runtime import Runtime, RootJournal
+        m.require(self.preparation is None and self.exercise is None,
+                  'environment-preparation-single-use')
+        self.static_panel()
+        self.complete._observe()
+        bindings = self.preparation_runtime = Runtime(self)
+        journal = RootJournal(bindings, lambda:getattr(self.preparation, 'original', None))
+        self.preparation = Preparation(
+            scope=self.scope, owner=self.scope.owner, pins=self.scope.pins, boot_id=bindings.boot_id,
+            host_capture=bindings.host_capture, capture_timer=bindings.capture,
+            strict_read=bindings.strict_read, journal_read=journal.read, journal_write=journal.write,
+            runner=timers.FixedSystemctlRunner(), eligibility=bindings.eligibility,
+            lock=self.lock, before_effect=self._preparation_effect,
+            deadline=self.end, clock=self.clock, sleep=time.sleep)
+        self.prepared = self.preparation.run()
+        self.scheduling.check.preparation_check = self.preparation_boundary
+        return self.prepared
+
+    def _preparation_effect(self):
+        self.maintenance_attempted = True
+
+    def preparation_boundary(self, scope, host, release):
+        m.require(scope == self.scope and self.prepared is not None
+                  and self.preparation.verify_reference(self.prepared) == self.prepared,
+                  'environment-preparation-reference')
+        expected_host = tuple((unit, *self.scheduling.check.original[unit]) for unit in h.HOST_UNITS)
+        m.require(self.prepared.host_original == expected_host, 'environment-preparation-host-original')
+        snap = self.preparation_runtime.capture()
+        m.require(type(snap) is m.TimerSnapshot and len(snap.states) == len(m.TIMERS),
+                  'environment-preparation-snapshot')
+        if release is not None and release.value is not None:
+            from operational_preparation import reference
+            m.require(release.value.get('schema') == 2
+                      and proxy.same(release.value.get('preparation'), reference(self.prepared))
+                      and proxy.same(release.value.get('original'),
+                          [dict(name=s.name, pin=s.pin, active=s.active, idle=True)
+                           for s in self.prepared.original]),
+                      'environment-preparation-release-original')
+        context = self.scheduling.check._context(host, release)
+        started = () if context is None else tuple(release.value['started'])
+        intent = None if context is None else release.value['start_intent']
+        for state, original in zip(snap.states, self.prepared.original):
+            allowed = (True,) if state.name in started else (False, True) if state.name == intent else (False,)
+            m.require((state.name, state.pin) == (original.name, original.pin)
+                      and state.active in allowed and (not state.active or original.active),
+                      'environment-preparation-timer-drift')
+        m.require(snap.whatsapp_timer_off is True and snap.worker_off is True,
+                  'environment-preparation-worker-drift')
+        return True
+
+    def _prepared_gate(self):
+        if getattr(self, 'require_preparation', False):
+            m.require(self.prepared is not None and self.preparation is not None
+                      and self.preparation.authenticate(self.prepared) == self.prepared,
+                      'environment-preparation-required')
 
     def boundary(self):
         return self.readers.supervisor(900)
@@ -205,7 +278,9 @@ class Environment:
         try:os.fsync(fd)
         finally:os.close(fd)
 
-    def preflight(self):
+    def preflight(self, *, prepared_required=False):
+        if prepared_required or getattr(self, 'prepared', None) is not None:
+            self._prepared_gate()
         self.boundary()
         for path in (m.GUARD,m.JOURNAL,h.EVO_GUARD,h.HOST_JOURNAL,h.RELEASE_JOURNAL,
                      self.runtime.ROOT/'managed',self.runtime.ROOT/'ownership.json',
@@ -235,6 +310,7 @@ class Environment:
 
     def build(self):
         m.require(self.exercise is None, 'environment-build-single-use')
+        self._prepared_gate()
         self.static_panel()
         self.complete.capture()
         with self.lock.acquire(timeout=1):
@@ -266,10 +342,47 @@ class Environment:
                 proxy=self.proxy,api=self.api,timer_reader=reader,worker_inventory=self.readers.workers,
                 guard_store=guards,evo_store=evo,release_journal=release_journal,completion_check=self.complete,
                 deadline=self.end,supervision_check=self.boundary,clock=self.clock,idle_boundary_reader=self.readers.idle)
+            if getattr(self, 'require_preparation', False):
+                self.exclusion.preparation = self.prepared
+                self.exclusion.preparation_check = self.preparation.verify_reference
             fence = m.Fence(guards,timer_control,self.exclusion,maintenance_probe.NativeProbe(),
                             self.scope.pins,self.scope.owner)
             self.exercise = e.MaintenanceExercise(bootstrap=boot,host=host,evo_store=evo,fence=fence,
                 exclusion=self.exclusion,release=e.ReleaseBindings(release_journal,self.complete,reader,runner),
                 loaded_guard=self.evo_loaded,complete=self.complete.exercise,wait_seconds=60)
+            if getattr(self, 'require_preparation', False):
+                self.exercise.preparation = self.prepared
+                self.exercise.preparation_check = self.preparation.authenticate
             self.scheduling.bind_exercise(self.exercise)
         return self.exercise
+
+    def execute(self):
+        """One complete PREP/maintenance/restore transaction, never data cutover."""
+        self.phase = 'preparation'
+        self.prepare()
+        self.phase = 'strict-preflight'
+        self.preflight(prepared_required=True)
+        self.phase = 'build'
+        exercise = self.build()
+        self.phase = 'exercise'
+        # PREP may have had no STOPs. Host/guard effects still require tracking.
+        self.maintenance_attempted = True
+        proof = exercise.run()
+        self.phase = 'final-verification'
+        m.require(self.complete(proof, self.scope.host_pins) is True
+                  and self.scheduling.host.value['stage'] == 'restored'
+                  and exercise.release.value['stage'] == 'released',
+                  'environment-restoration-unproven')
+        self.preparation.verify_reference(self.prepared)
+        final = self.preparation_runtime.strict_read()
+        m.require(tuple((s.name, s.pin, s.active) for s in final.states)
+                  == tuple((s.name, s.pin, s.active) for s in self.prepared.original),
+                  'environment-original-timers-not-restored')
+        m.require(h.HostScheduling._state(self.scheduling.host._observe())
+                  == {u:(active, sub) for u, active, sub in self.prepared.host_original},
+                  'environment-original-host-not-restored')
+        self.phase = 'completed'
+        return dict(status='pass', mode='maintenance-exercise-no-data-cut', approval=False,
+                    production_cutover=False, maintenance_armed=False,
+                    completion_id=proof.completion_id, original_timers_restored=True,
+                    original_host_dispatchers_restored=True, calls_and_bot_paused=True)

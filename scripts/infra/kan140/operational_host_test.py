@@ -353,6 +353,40 @@ class GuardTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_lock_acquisition_epoch_changes_only_after_owned_acquisition(self):
+        runtime = SimpleNamespace(_lock_depth=0)
+        @contextmanager
+        def locked(root):
+            runtime._lock_depth = 1
+            try:
+                yield
+            finally:
+                runtime._lock_depth = 0
+        backup = SimpleNamespace(ROOT=Path('/var/lib/clicaepede/kan133'), locked=locked)
+        lock = h.SharedLock(backup, runtime, ownership_check=lambda:runtime._lock_depth == 1)
+        self.assertEqual(lock.acquisition_id, 0)
+        for epoch in (1, 2):
+            with lock.acquire(timeout=1):
+                self.assertEqual(lock.acquisition_id, epoch)
+                with self.assertRaisesRegex(m.Rejected, 'lock-policy'):
+                    with lock.acquire(timeout=1):
+                        self.fail('Nested acquisition')
+            self.assertEqual(lock.acquisition_id, epoch)
+            self.assertFalse(lock.held())
+
+    def test_failed_lock_acquisition_does_not_create_an_epoch(self):
+        runtime = SimpleNamespace(_lock_depth=0)
+        @contextmanager
+        def failed(root):
+            raise RuntimeError('fixture lock unavailable before acquisition')
+            yield
+        backup = SimpleNamespace(ROOT=Path('/var/lib/clicaepede/kan133'), locked=failed)
+        lock = h.SharedLock(backup, runtime, ownership_check=lambda:False)
+        with self.assertRaises(RuntimeError):
+            with lock.acquire(timeout=1):
+                self.fail('Unavailable lock')
+        self.assertEqual(lock.acquisition_id, 0)
+
     def test_real_proc_reader_preserves_sleeping_shell_and_rejects_pid_reuse(self):
         def stat(start):
             return b'42 (sh) S ' + b' '.join([b'0']*18+[str(start).encode()])
