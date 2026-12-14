@@ -592,10 +592,10 @@ class NativeRootCASFilesTests(unittest.TestCase):
                 self.assertNotEqual(first.revision, second.revision)
                 with self.assertRaisesRegex(m.Rejected, 'store-cas-conflict'):
                     files.write(str(target), first, b'{}')
-                target.chown(1000, 1000)
+                os.chown(target, 1000, 1000)
                 with self.assertRaises(m.Rejected):
                     files.read(str(target))
-                target.chown(0, 0)
+                os.chown(target, 0, 0)
                 target.unlink()
                 target.symlink_to(root/'missing')
                 with self.assertRaises(m.Rejected):
