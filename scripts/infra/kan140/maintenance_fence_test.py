@@ -147,6 +147,9 @@ class MaintenanceFenceTest(unittest.TestCase):
             self.assertEqual(row['service'], 'noop@internal')
             self.assertEqual(row.get('tls'), {} if entry == 'https' else None)
         self.assertEqual(h.stage(), 'armed')
+        record = json.loads(h.store.files[m.JOURNAL].data)
+        self.assertEqual(record['schema'], 1)
+        self.assertNotIn('preparation', record)
 
     def test_journal_intents_precede_every_mutation(self):
         h = self.h
@@ -487,6 +490,225 @@ class MaintenanceFenceTest(unittest.TestCase):
             h.fence.arm()
         self.assertIn(m.GUARD, h.store.files)
         self.assertFalse(any(e.startswith('stop:') for e in h.events))
+
+
+class PreparedFenceTest(unittest.TestCase):
+    def setUp(self):
+        import operational_preparation as preparation
+        self.preparation = preparation
+        self.h = Harness()
+        h = self.h
+        self.proof = preparation.Prepared(
+            owner=h.owner, pins=h.pins, boot_id='11111111-2222-3333-4444-555555555555',
+            original=tuple(preparation.OriginalTimer(s.name, s.pin, s.active)
+                           for s in h.original),
+            host_original=(('cron.service', 'active', 'running'),
+                           ('apt-daily.timer', 'inactive', 'dead'),
+                           ('apt-daily-upgrade.timer', 'active', 'waiting')),
+            journal_revision='prep-rev-1', journal_sha256='4' * 64)
+        h.timers.states = tuple(replace(s, active=False, idle=True) for s in h.original)
+        self.validations = []
+
+    def validate(self, proof):
+        self.validations.append(proof)
+        self.assertEqual(proof, self.proof)
+        return proof
+
+    def arm(self):
+        return self.h.fence.arm_prepared(self.proof, self.validate)
+
+    def rewrite_record(self, change):
+        entry = self.h.store.files[m.JOURNAL]
+        record = json.loads(entry.data)
+        change(record)
+        self.h.store.files[m.JOURNAL] = replace(entry, data=m.encode(record))
+
+    def test_schema2_happy_original_flags_no_quiesce_and_no_baseline_rebase(self):
+        h = self.h
+        stopped = h.timers.states
+        # Model the all-off baseline captured by a real TimerControl at PREP.
+        h.timers.original = stopped
+        result = self.arm()
+        record = json.loads(h.store.files[m.JOURNAL].data)
+        self.assertIsInstance(result, m.Verification)
+        self.assertEqual(record['schema'], 2)
+        self.assertEqual(record['preparation'], self.preparation.reference(self.proof))
+        self.assertEqual(record['before'], [s.active for s in self.proof.original])
+        self.assertEqual(h.timers.original, stopped)
+        self.assertEqual(h.timers.states, stopped)
+        self.assertEqual(h.events, ['guard-write-intent', 'guard-write', 'guard-written', 'armed'])
+        self.assertIs(h.fence.preparation, self.proof)
+        self.assertEqual(h.fence.preparation_validator, self.validate)
+        self.assertFalse(any(hasattr(s, 'idle') for s in self.proof.original))
+
+    def test_record_load_and_verify_each_freshly_authenticate(self):
+        h = self.h
+        self.arm()
+        calls = len(self.validations)
+        before = tuple(m.TimerState(s.name, s.pin, s.active, True) for s in self.proof.original)
+        h.fence._record('armed', before, h.store.files[m.GUARD])
+        self.assertGreater(len(self.validations), calls)
+        calls = len(self.validations)
+        h.fence._load()
+        self.assertGreater(len(self.validations), calls)
+        calls = len(self.validations)
+        h.fence.verify()
+        self.assertGreater(len(self.validations), calls)
+        h.fence.preparation_validator = lambda proof: True
+        with self.assertRaisesRegex(m.Rejected, 'authenticated-preparation-required'):
+            h.fence.verify()
+
+    def test_real_systemd_adapter_keeps_observed_all_off_original(self):
+        from maintenance_timers_test import Host
+        host = Host()
+        for name in m.TIMERS:
+            host.set_active(name, False)
+        h = self.h
+        h.pins = replace(h.pins, timer_sha256=host.approved)
+        self.proof = replace(self.proof, pins=h.pins, original=tuple(
+            self.preparation.OriginalTimer(name, pin, i % 2 == 0)
+            for i, (name, pin) in enumerate(host.approved)))
+        h.timers = host.adapter
+        h.fence = h.new()
+        self.assertIsNone(h.timers.original)
+        self.arm()
+        self.assertTrue(all(not s.active and s.idle for s in h.timers.original))
+        self.assertEqual(h.timers.current, h.timers.original)
+        self.assertEqual(host.commands, [])
+        self.assertEqual(json.loads(h.store.files[m.JOURNAL].data)['before'],
+                         [s.active for s in self.proof.original])
+
+    def test_missing_boolean_or_different_authenticated_proof_rejected(self):
+        for validator in (None, lambda proof: True,
+                          lambda proof: replace(proof, journal_revision='other')):
+            with self.subTest(validator=validator):
+                h = Harness()
+                with self.assertRaises(m.Rejected):
+                    h.fence.arm_prepared(self.proof, validator)
+                self.assertEqual(h.events, [])
+                calls = []
+                h.external.check = lambda *args: calls.append('external')
+                with self.assertRaisesRegex(m.Rejected, 'manual-reconcile-required'):
+                    h.fence.arm_prepared(self.proof, lambda p: calls.append('validator'))
+                self.assertEqual(calls, [])
+
+    def test_invalid_proof_scope_and_shape_rejected_without_mutation(self):
+        original = self.proof.original
+        bad = [True, replace(self.proof, owner='b' * 32),
+               replace(self.proof, pins=replace(self.h.pins, writer_scope_sha256='5' * 64)),
+               replace(self.proof, original=original[:-1]),
+               replace(self.proof, original=tuple(reversed(original))),
+               replace(self.proof, original=(replace(original[0], pin='5' * 64),) + original[1:]),
+               replace(self.proof, original=(replace(original[0], active=1),) + original[1:]),
+               replace(self.proof, boot_id=''), replace(self.proof, journal_revision=''),
+               replace(self.proof, journal_sha256='not-a-sha'),
+               replace(self.proof, host_original=self.proof.host_original[:-1]),
+               replace(self.proof, host_original=(('cron.service', True, True),)
+                       + self.proof.host_original[1:])]
+        for proof in bad:
+            with self.subTest(proof=proof):
+                h = Harness()
+                with self.assertRaises(m.Rejected):
+                    h.fence.arm_prepared(proof, lambda p: p)
+                self.assertEqual(h.events, [])
+
+    def test_current_real_snapshot_must_be_all_off_idle(self):
+        for changes in ({'active': True}, {'idle': False}):
+            with self.subTest(changes=changes):
+                h = Harness()
+                h.timers.states = (replace(self.h.timers.states[0], **changes),) + self.h.timers.states[1:]
+                with self.assertRaisesRegex(m.Rejected, 'prepared-timers-must-be-quiet'):
+                    h.fence.arm_prepared(self.proof, self.validate)
+                self.assertEqual(h.events, [])
+
+    def test_reference_tamper_original_tamper_and_schema_downgrade_rejected(self):
+        changes = [lambda r: r.update(schema=1),
+                   lambda r: r.pop('preparation'),
+                   lambda r: r['preparation'].update(journal_revision='tampered'),
+                   lambda r: r['preparation'].update(journal_sha256='5' * 64),
+                   lambda r: r['before'].__setitem__(0, not r['before'][0])]
+        for change in changes:
+            with self.subTest(change=change):
+                self.setUp()
+                self.arm()
+                self.rewrite_record(change)
+                events = list(self.h.events)
+                with self.assertRaises(m.Rejected):
+                    self.h.fence.verify()
+                self.assertEqual(self.h.events, events)
+
+    def test_preparation_replacement_after_arm_rejected(self):
+        self.arm()
+        self.h.fence.preparation = replace(self.proof, journal_revision='new')
+        self.h.fence.preparation_validator = lambda proof: proof
+        with self.assertRaisesRegex(m.Rejected, 'preparation-reference-drift'):
+            self.h.fence.verify()
+
+    def test_lost_durable_authentication_and_probe_time_drift_block_verify(self):
+        self.arm()
+        h = self.h
+        events = list(h.events)
+        def lost(proof):
+            raise RuntimeError('PRIVATE durable PREP changed')
+        h.fence.preparation_validator = lost
+        with self.assertRaisesRegex(m.Rejected, '^adapter-failed-manual-reconcile$'):
+            h.fence.verify()
+        self.assertEqual(h.events, events)
+
+        self.setUp()
+        self.arm()
+        h = self.h
+        h.probe_hook = lambda proof: (setattr(h.fence, 'preparation_validator', lost) or proof)
+        with self.assertRaisesRegex(m.Rejected, '^adapter-failed-manual-reconcile$'):
+            h.fence.verify()
+
+    def test_current_timer_drift_after_arm_rejected_without_mutation(self):
+        self.arm()
+        h = self.h
+        h.timers.states = (replace(h.timers.states[0], active=True),) + h.timers.states[1:]
+        events = list(h.events)
+        with self.assertRaisesRegex(m.Rejected, 'timer-state-mismatch'):
+            h.fence.verify()
+        self.assertEqual(h.events, events)
+
+    def test_new_instance_cannot_adopt_schema2_or_rearm(self):
+        self.arm()
+        events = list(self.h.events)
+        with self.assertRaises(m.Rejected):
+            self.h.new().verify()
+        with self.assertRaises(m.Rejected):
+            self.h.new().arm_prepared(self.proof, self.validate)
+        self.assertEqual(self.h.events, events)
+
+    def test_legacy_release_rejected_before_authorization_or_timer_calls(self):
+        self.arm()
+        h = self.h
+        h.external.authorized = True
+        def forbidden(*args):
+            self.fail('legacy release adapter called')
+        h.external.authorize_release = h.timers.resume = forbidden
+        events = list(h.events)
+        with self.assertRaisesRegex(m.Rejected, 'prepared-two-phase-release-required'):
+            h.fence.release(h.success())
+        self.assertEqual(h.events, events)
+
+    def test_failed_prepared_arm_is_one_shot_without_further_adapter_calls(self):
+        for stage in ('guard-write-intent', 'guard-write', 'guard-written', 'armed'):
+            with self.subTest(stage=stage):
+                self.setUp()
+                h = self.h
+                h.store.fail_after = stage
+                with self.assertRaises(m.Rejected):
+                    self.arm()
+                events, calls = list(h.events), len(self.validations)
+                def forbidden(*args):
+                    self.fail('adapter called after failure')
+                h.external.check = h.store.read = h.timers.snapshot = forbidden
+                for operation in (self.arm, h.fence.arm, h.fence.verify):
+                    with self.assertRaises(m.Rejected):
+                        operation()
+                self.assertEqual(h.events, events)
+                self.assertEqual(len(self.validations), calls)
 
 
 if __name__ == '__main__':

@@ -130,11 +130,17 @@ class SharedLock:
     runtime depth alone is not ownership evidence. backup.locked is the reviewed
     fail-fast LOCK_NB implementation, never a blocking/retrying lock wrapper.
     """
+    PREPARATION_PROTOCOL = 2
     def __init__(self, backup, runtime, *, ownership_check):
         m.require(str(backup.ROOT).replace('\\', '/') == '/var/lib/clicaepede/kan133'
                   and callable(ownership_check), 'lock-binding-required')
         self.backup,self.runtime = backup,runtime
         self.ownership_check = ownership_check
+        self._generation = 0
+
+    @property
+    def acquisition_id(self):
+        return getattr(self, '_generation', 0)
 
     def held(self):
         depth = self.runtime._lock_depth
@@ -148,6 +154,7 @@ class SharedLock:
         m.require(type(timeout) is int and timeout==1 and not self.held(), 'lock-policy')
         with self.backup.locked(self.backup.ROOT):
             m.require(self.held(), 'lock-ownership-unproven')
+            self._generation = self.acquisition_id + 1
             yield
 
 

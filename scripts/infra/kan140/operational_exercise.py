@@ -339,6 +339,7 @@ class ReleaseBindings:
 
 
 class MaintenanceExercise:
+    PREPARATION_PROTOCOL = 2
     def __init__(self, *, bootstrap: Bootstrap, host: h.HostScheduling,
                  evo_store: h.EvolutionGuardStore, fence: m.Fence,
                  exclusion: x.Exclusion, release: ReleaseBindings,
@@ -383,6 +384,7 @@ class MaintenanceExercise:
         self.sleep, self.wait_seconds = sleep, wait_seconds
         self.used, self.failed, self.phase = False, False, 'new'
         self.release, self.proof = None, None
+        self.preparation, self.preparation_check = None, None
 
     def _held(self, state=True):
         self.bootstrap.boundary()
@@ -426,6 +428,13 @@ class MaintenanceExercise:
             with self.lock.acquire(timeout=1):
                 self._held()
                 self.phase = 'host-pause'
+                if self.preparation is not None:
+                    from operational_preparation import Prepared
+                    m.require(type(self.preparation) is Prepared and callable(self.preparation_check)
+                              and self.preparation_check(self.preparation) == self.preparation
+                              and self.preparation.owner == self.scope.owner
+                              and self.preparation.pins == self.scope.pins,
+                              'exercise-preparation-unproven')
                 self.bootstrap.gate('host-pause')
                 self.host.pause()
                 self.host.verify_paused()
@@ -453,7 +462,8 @@ class MaintenanceExercise:
                 self._save('evo-loaded', revision=entry.revision)
                 self.phase = 'fence-arm'
                 self._held()
-                verification = self.fence.arm()
+                verification = (self.fence.arm() if self.preparation is None else
+                                self.fence.arm_prepared(self.preparation, self.preparation_check))
                 self.phase = 'mark-armed'
                 self._held()
                 self.exclusion.mark_armed(verification)

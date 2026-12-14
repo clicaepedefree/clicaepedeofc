@@ -340,5 +340,227 @@ class RestoreClassifierTests(unittest.TestCase):
                 context=f.context,held=True,frame=f.frame())
 
 
+class PreparationClassifierTests(unittest.TestCase):
+    def setUp(self):
+        guards = ExitStack()
+        self.addCleanup(guards.close)
+        for target in ('builtins.open', 'os.open', 'subprocess.Popen', 'socket.socket'):
+            guards.enter_context(patch(target, side_effect=AssertionError('offline only: '+target)))
+        self.f = Fixture()
+
+    def classify(self, fixture=None, **kwargs):
+        f = fixture or self.f
+        args = dict(original_timer_names=(f.pair[1],), processes=f.processes,
+                    rows=f.rows, frame=f.frame())
+        args.update(kwargs)
+        return f.classifier.classify_preparation(**args)
+
+    def contract(self, fixture=None, **kwargs):
+        f = fixture or self.f
+        args = dict(processes=f.processes, rows=f.rows, host_pins=f.pins,
+                    allowed_timer_names=(f.pair[1],), frame=f.frame())
+        args.update(kwargs)
+        return f.classifier.process_contract_preparation(**args)
+
+    def rejected(self, fixture=None, **kwargs):
+        with self.assertRaises(m.Rejected):
+            self.classify(fixture, **kwargs)
+
+    def test_six_app_roots_without_any_commit_context_or_proof(self):
+        for unit, argv in PROFILES[:6]:
+            with self.subTest(unit=unit):
+                f = Fixture(unit, argv)
+                del f.proof, f.context
+                with patch.object(m, 'SuccessProof', side_effect=AssertionError('no fake proof')), \
+                     patch.object(b, 'RestoreContext', side_effect=AssertionError('no fake context')):
+                    result = self.contract(f)
+                self.assertIs(type(result), r.DrainActivities)
+                self.assertFalse(hasattr(result, 'proof'))
+                self.assertEqual(result, r.DrainActivities(f.processes, (f.pair,)))
+                self.assertEqual(f.actor_calls, [(f.processes, f.processes)])
+                self.assertIn(f.fragment(unit), f.source_calls)
+                self.assertIn(SCHEDULER if unit.startswith('kan135') else argv[1], f.source_calls)
+
+    def test_fresh_fork_after_first_capture_and_complete_drain(self):
+        f = self.f
+        self.assertEqual(self.contract().processes, f.processes)
+        f.child()
+        f.child(902, 901)
+        self.assertEqual(self.contract().processes, f.processes)
+        f.processes = f.expected_processes = f.expected_admitted = ()
+        f.states[f.unit].update(ActiveState='inactive', SubState='dead', MainPID='0')
+        self.assertEqual(self.contract(), r.DrainActivities((), ()))
+        self.assertEqual(len(f.actor_calls), 3)
+
+    def test_queued_before_timer_stop_without_pid_is_attributed_from_whole_frame(self):
+        f = self.f
+        f.processes = f.expected_processes = f.expected_admitted = ()
+        f.states[f.unit].update(ActiveState='inactive', SubState='dead', MainPID='0', Job='23')
+        self.assertEqual(self.contract(), r.DrainActivities((), (f.pair,)))
+        self.assertIn(f.fragment(f.unit), f.source_calls)
+        for queue in ((), (('24', f.unit),), (('23', 'foreign.service'),),
+                      (('23', f.unit), ('23', f.unit))):
+            with self.subTest(queue=queue):
+                self.rejected(frame=replace(f.frame(), systemd_jobs=queue))
+        self.rejected(frame=replace(f.frame(), unit_jobs=()))
+        self.rejected(frame=replace(f.frame(), unit_jobs=f.frame().unit_jobs*2))
+        f.files[f.fragment(f.unit)] = TrustedFile(b'foreign unit', 0, 0, 0o644)
+        self.rejected()
+
+    def test_queue_can_start_into_verified_root_and_children(self):
+        f = self.f
+        f.states[f.unit]['Job'] = '23'
+        f.child()
+        self.assertEqual(self.contract(), r.DrainActivities(f.processes, (f.pair,)))
+        f.states[f.unit]['Job'] = '0'
+        self.assertEqual(self.contract().processes, f.processes)
+
+    def test_original_timer_names_are_exact_unique_app_tuple(self):
+        for names in (None, [], [self.f.pair[1]], (True,), (self.f.pair[1],)*2,
+                      ('foreign.timer',), ('apt-daily.timer',), ('kan133-unknown.timer',)):
+            with self.subTest(names=names):
+                self.rejected(original_timer_names=names)
+        self.assertEqual(self.classify(original_timer_names=()), r.DrainActivities((), ()))
+        self.assertEqual(self.classify(original_timer_names=m.TIMERS).unit_pairs, (self.f.pair,))
+
+    def test_unselected_foreign_and_os_work_is_not_admitted_and_all_actors_are_checked(self):
+        f = self.f
+        foreign = h.Process(950, 'foreign-start', ('/usr/bin/docker', 'run', 'foreign'),
+                            '/usr/bin/docker', '0::/system.slice/foreign.service')
+        apt = h.Process(951, 'apt-start', ('/bin/sh', APT, 'update'),
+                        '/usr/bin/dash', '0::/system.slice/apt-daily.service')
+        admitted = f.processes
+        f.processes += (foreign, apt)
+        f.expected_processes, f.expected_admitted = f.processes, admitted
+        f.states['apt-daily.service'].update(MainPID='951', ActiveState='active', SubState='running')
+        f.actor_result = False
+        with self.assertRaisesRegex(m.Rejected, '^restore-actor-contract$'):
+            self.contract()
+        self.assertEqual(f.actor_calls, [(f.processes, admitted)])
+        self.assertEqual(self.classify().processes, admitted)
+        self.assertEqual(self.classify(original_timer_names=()).processes, ())
+
+    def test_unselected_queued_jobs_are_not_authorized_main_must_validate_global_frame(self):
+        f = self.f
+        f.states['apt-daily.service']['Job'] = '24'
+        frame = replace(f.frame(), systemd_jobs=f.frame().systemd_jobs+(('25', 'foreign.service'),))
+        self.assertEqual(self.classify(frame=frame).unit_pairs, (f.pair,))
+        self.assertEqual(self.classify(original_timer_names=(), frame=frame).unit_pairs, ())
+
+    def test_main_positional_api_checks_every_actor_even_without_eligible_timers(self):
+        f = self.f
+        helper = h.Process(950, 'helper-start', ('/usr/bin/python3', '/opt/source-helper.py'),
+                           '/usr/bin/python3.12', '0::/system.slice/unattended-upgrades.service')
+        foreign = h.Process(951, 'foreign-start', ('/usr/bin/docker', 'run', 'foreign'),
+                            '/usr/bin/docker', '0::/system.slice/foreign.service')
+        f.processes += (helper, foreign)
+        f.expected_processes, f.expected_admitted = f.processes, ()
+        result = f.classifier.process_contract_preparation(f.processes, f.rows, f.pins, (), f.frame())
+        self.assertEqual(result, r.DrainActivities((), ()))
+        self.assertEqual(f.actor_calls, [(f.processes, ())])
+        f.actor_result = False
+        with self.assertRaisesRegex(m.Rejected, '^restore-actor-contract$'):
+            f.classifier.process_contract_preparation(f.processes, f.rows, f.pins, (), f.frame())
+        self.assertEqual(f.actor_calls, [(f.processes, ()), (f.processes, ())])
+
+    def test_unknown_argv_never_authorized_by_fixed_name_and_cgroup(self):
+        f = self.f
+        argv = ('/usr/bin/python3', APP+'backup.py', 'unknown')
+        f.processes = (replace(f.processes[0], argv=argv),)
+        f.images[900] = replace(f.images[900], argv=argv)
+        self.rejected()
+
+    def test_root_and_child_image_integrity_pid_reuse_uid_and_cgroup(self):
+        for child in (False, True):
+            for change in (dict(pid=999), dict(start='reused-start'), dict(uid=1000),
+                           dict(cgroup='0::/system.slice/foreign.service'),
+                           dict(argv=('/tmp/foreign',)), dict(exe='/tmp/foreign')):
+                with self.subTest(child=child, change=change):
+                    f = Fixture()
+                    pid = f.child().pid if child else 900
+                    f.images[pid] = replace(f.images[pid], **change)
+                    self.rejected(f)
+        f = self.f
+        f.images[900] = replace(f.images[900], sha256='3'*64)
+        self.rejected()
+
+    def test_nonroot_app_children_and_broken_ancestry_are_rejected(self):
+        for unit, argv in PROFILES[:6]:
+            for change in (dict(uid=42), dict(uid=True), dict(ppid=1), dict(ppid=999),
+                           dict(ppid=901), dict(sha256='not-a-hash')):
+                with self.subTest(unit=unit, change=change):
+                    f = Fixture(unit, argv)
+                    child = f.child()
+                    f.images[child.pid] = replace(f.images[child.pid], **change)
+                    self.rejected(f)
+
+    def test_prune_and_os_writers_never_authorized_even_as_app_children(self):
+        for argv in (('/usr/bin/docker', 'system', 'prune'), ('/usr/bin/containerd', 'prune'),
+                     ('/usr/bin/apt-get', 'update'), ('/usr/bin/apt', 'update'),
+                     ('/usr/bin/dpkg', '--configure', '-a'), ('/bin/sh', APT, 'update'),
+                     (HELPER, 'wait-online'), ('/usr/bin/unattended-upgrade',)):
+            with self.subTest(argv=argv):
+                f = Fixture()
+                f.child(argv=argv)
+                self.rejected(f)
+
+    def test_sources_and_service_provenance_cannot_be_relaxed(self):
+        for path in (APP+'backup.py', self.f.fragment(self.f.unit)):
+            for change in (dict(data=b'foreign'), dict(uid=1000), dict(gid=1000), dict(mode=0o666)):
+                with self.subTest(path=path, change=change):
+                    f = Fixture()
+                    f.files[path] = replace(f.files[path], **change)
+                    self.rejected(f)
+        for field, value in (('Id', 'foreign.service'), ('LoadState', 'not-found'),
+                             ('FragmentPath', '/tmp/foreign.service'), ('DropInPaths', 'override'),
+                             ('NeedDaemonReload', 'yes'), ('MainPID', '999'), ('ControlPID', '999')):
+            with self.subTest(field=field):
+                f = Fixture()
+                f.states[f.unit][field] = value
+                self.rejected(f)
+
+    def test_root_binary_manifest_and_observation_scope_still_required(self):
+        for change in (dict(target='/tmp/python'), dict(sha256='3'*64),
+                       dict(uid=1000), dict(gid=1000), dict(mode=0o666)):
+            with self.subTest(change=change):
+                f = Fixture()
+                f.manifest['binaries']['/usr/bin/python3'].update(change)
+                f.build()
+                self.rejected(f)
+        self.f.manifest['idle_boundary']['job_units'] = []
+        self.f.build()
+        self.rejected()
+
+    def test_observations_and_boundary_must_remain_fresh(self):
+        f = self.f
+        initial = dict(f.states[f.unit])
+        with patch.object(f.classifier, 'state', side_effect=(initial, dict(initial, MainPID='901'))):
+            self.rejected()
+        with patch.object(f.classifier, 'boundary', side_effect=(True, False)):
+            self.rejected()
+        f.boundary_ok = False
+        self.rejected()
+
+    def test_actor_contract_runs_each_time_and_requires_literal_true(self):
+        f = self.f
+        self.contract()
+        self.contract()
+        self.assertEqual(len(f.actor_calls), 2)
+        for result in (False, None, 1):
+            f.actor_result = result
+            with self.assertRaisesRegex(m.Rejected, '^restore-actor-contract$'):
+                self.contract()
+        f.images[900] = replace(f.images[900], start='reused')
+        calls = len(f.actor_calls)
+        with self.assertRaises(m.Rejected):
+            self.contract()
+        self.assertEqual(len(f.actor_calls), calls)
+
+    def test_no_readers_or_actors_called_by_constructor(self):
+        fail = lambda *args, **kwargs: self.fail('constructor performed observation')
+        r.Classifier(self.f.manifest, source_reader=fail, state_reader=fail,
+                     image_reader=fail, actor_contract=fail, boundary=fail)
+
+
 if __name__ == '__main__':
     unittest.main()

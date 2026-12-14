@@ -5,6 +5,11 @@ timer must occur in the same durable restore context. Unit/source pins and the
 actual root process image/argv authenticate execution; descendants must form a
 complete ancestry chain back to that root. Root/OS compromise is outside the
 explicit operator contract. No service actions, imports with effects or retries.
+
+Preparation drain attribution is separate from postcommit restoration. MAIN
+authenticates original active timers from its owner's durable PREP or a real
+capture before the initial effect, and validates all frame jobs/scopes and idle
+conditions. DrainActivities is neither a commit proof nor permission to mutate.
 """
 from dataclasses import dataclass
 import json
@@ -29,6 +34,12 @@ class ProcessImage:
     cgroup: str
 
 
+@dataclass(frozen=True)
+class DrainActivities:
+    processes: tuple
+    unit_pairs: tuple
+
+
 APP = '/opt/clicaepede/kan133/'
 SCHEDULER = '/opt/clicaepede/kan135/scheduler.py'
 APT = '/usr/lib/apt/apt.systemd.daily'
@@ -46,6 +57,7 @@ PROFILES = {
                                   (('/bin/sh', APT, 'install'), '/usr/bin/dash', APT)),
 }
 ALLOWED = tuple((unit, unit[:-8]+'.timer') for unit in PROFILES)
+APP_ALLOWED = tuple(pair for pair in ALLOWED if pair[1] in m.TIMERS)
 BUSY = (('active','running'), ('activating','start'), ('activating','start-pre'),
         ('activating','start-post'), ('deactivating','stop'), ('deactivating','stop-post'))
 
@@ -62,6 +74,7 @@ def unit_member(proc, unit):
 
 
 class Classifier:
+    PREPARATION_PROTOCOL = 2
     def __init__(self, manifest, *, source_reader, state_reader, image_reader,
                  actor_contract, boundary):
         m.require(type(manifest) is dict and all(callable(c) for c in
@@ -125,6 +138,28 @@ class Classifier:
                   and all(pair in ALLOWED for pair in context.allowed_pairs)
                   and type(processes) is tuple and len(processes) <= 8192
                   and type(frame) is x.IdleBoundary, 'restore-context-required')
+        admitted, pairs = self._classify(context.allowed_pairs, processes, frame)
+        return b.PersistentActivities(context.proof, admitted, pairs)
+
+    def classify_preparation(self, original_timer_names: tuple[str, ...], processes, rows, frame) -> DrainActivities:
+        """Attribute only APP drain work; caller authenticates timer provenance.
+
+        A queued unit with PID 0 admits a pinned unit pair, never a process.
+        Current processes, including newly forked children, are authenticated
+        afresh against the current service state and whole-frame job queue.
+        Unselected/foreign work is never added to the returned activities.
+        """
+        m.require(self.boundary() is True and type(original_timer_names) is tuple
+                  and all(type(name) is str and name in m.TIMERS for name in original_timer_names)
+                  and len(set(original_timer_names)) == len(original_timer_names)
+                  and type(processes) is tuple and len(processes) <= 8192
+                  and type(frame) is x.IdleBoundary, 'restore-preparation-input')
+        pairs = tuple(pair for pair in APP_ALLOWED if pair[1] in original_timer_names)
+        admitted, pairs = self._classify(pairs, processes, frame, preparation=True)
+        return DrainActivities(admitted, pairs)
+
+    def _classify(self, allowed_pairs, processes, frame, *, preparation=False):
+        m.require(all(type(proc) is h.Process for proc in processes), 'restore-process-snapshot')
         by_pid = {proc.pid:proc for proc in processes}
         m.require(len(by_pid) == len(processes) and all(type(proc) is h.Process for proc in processes),
                   'restore-process-snapshot')
@@ -132,7 +167,7 @@ class Classifier:
         m.require(type(frame.unit_jobs) is tuple and len(observed_jobs) == len(frame.unit_jobs)
                   and type(frame.systemd_jobs) is tuple, 'restore-job-frame')
         admitted, pairs = [], []
-        for unit, timer in context.allowed_pairs:
+        for unit, timer in allowed_pairs:
             m.require(unit in self.manifest['idle_boundary']['job_units'], 'restore-job-observation-scope')
             state = self._state(unit)
             m.require(observed_jobs.get(unit) == state['Job'], 'restore-job-observation-drift')
@@ -167,11 +202,22 @@ class Classifier:
                 text = (' '.join(proc.argv)+' '+proc.exe).lower()
                 m.require(not ('prune' in text and any(token in text for token in ('docker','containerd'))),
                           'restore-prune-never-authorized')
+                if preparation:
+                    m.require(not any(token in text for token in ('/apt-get', '/apt ', '/dpkg',
+                              'apt.systemd.daily', 'unattended-upgrade', APT_HELPER)),
+                              'restore-preparation-os-writer')
             m.require(self._state(unit) == state, 'restore-unit-observation-changed')
             admitted.extend(members)
             pairs.append((unit,timer))
         m.require(self.boundary() is True, 'restore-boundary')
-        return b.PersistentActivities(context.proof,tuple(admitted),tuple(pairs))
+        return tuple(admitted), tuple(pairs)
+
+    def process_contract_preparation(self, processes, rows, host_pins, allowed_timer_names, frame) -> DrainActivities:
+        """Fresh all-actor check; no global precommit process-contract bypass."""
+        result = self.classify_preparation(allowed_timer_names, processes, rows, frame)
+        m.require(self.actors(processes,rows,host_pins,admitted=result.processes) is True,
+                  'restore-actor-contract')
+        return result
 
     def process_contract(self, processes, rows, pins, *, context=None, held=True, frame=None):
         admitted = ()

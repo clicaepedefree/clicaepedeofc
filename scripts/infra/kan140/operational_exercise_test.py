@@ -36,6 +36,7 @@ class SyntheticLock:
         assert timeout == 1 and not self.active
         self.active = True
         self.entries += 1
+        self.f.lock._generation = self.f.lock.acquisition_id + 1
         self.f.events.append('lock-enter')
         try:
             self.f.hit('lock')

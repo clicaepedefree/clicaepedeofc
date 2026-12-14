@@ -53,6 +53,10 @@ jobs:
         run: |
           set -e
           sudo env KAN140_PROXY_NATIVE=true python3 -B scripts/infra/kan140/operational_proxy_test.py
+      - name: Validar journal privado de preparacao em Linux root isolado
+        run: |
+          set -e
+          sudo -H python3 -B -m unittest discover -s scripts/infra/kan140 -p 'operational_preparation_runtime_test.py' -v
       - name: Ensaiar permissoes Compose sem sessao real ou rede
         run: |
           set -e

@@ -26,6 +26,7 @@ import maintenance_fence as m
 
 
 class TwoPhaseRelease:
+    PREPARATION_PROTOCOL = 2
     def __init__(self, fence, extra_guardstore, extra_path, extra_entry,
                  completion_check, journal, lock, timers_read, runner, *,
                  clock=time.monotonic, sleep=time.sleep, wait_seconds=120):
@@ -90,6 +91,9 @@ class TwoPhaseRelease:
                         admin=self._entry(guard), evo=self._entry(self.entry), evo_path=self.path,
                         fence_journal=dict(data_hex=journal.data.hex(), revision=journal.revision),
                         deleted=[], started=[], start_intent=None)
+            if self.f.preparation is not None:
+                from operational_preparation import reference
+                plan.update(schema=2, preparation=reference(self.f.preparation))
             # JSON round trip gives the own JSON writer one unambiguous value shape.
             plan = json.loads(m.encode(plan))
             self._held(True)

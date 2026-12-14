@@ -2,6 +2,8 @@
 
 API: Fence(store, timers, external, probe, pins, owner).arm(); verify() returns
 a Verification; release(SuccessProof) requires separate external authorization.
+arm_prepared(Prepared, validator) authenticates durable PREP and writes schema 2;
+its legacy release is disabled. The caller uses the separate TwoPhaseRelease.
 owner is a fresh, non-secret 32-hex nonce, never reused for another transaction.
 Keep the caller's real backup.lock continuously held, including release.
 
@@ -199,6 +201,7 @@ def guard_bytes(owner):
 
 
 class Fence:
+    PREPARATION_PROTOCOL = 2
     def __init__(self, store: Store, timers: TimerControl, external: ExternalFence,
                  probe, pins: Pins, owner: str):
         require(type(pins) is Pins and type(pins.lock_id) is str
@@ -213,6 +216,47 @@ class Fence:
         self.pins, self.owner = pins, owner
         self.guard = guard_bytes(owner)
         self.failed = False
+        self.preparation = self.preparation_validator = None
+        self._preparation_reference = None
+        self._prepared_attempted = False
+
+    def _prepared_reference(self):
+        # Lazy import: preparation itself depends on the fence's value types.
+        import operational_preparation as preparation
+
+        proof = self.preparation
+        require(type(proof) is preparation.Prepared and callable(self.preparation_validator),
+                'authenticated-preparation-required')
+        require(proof.owner == self.owner and type(proof.pins) is Pins
+                and proof.pins == self.pins, 'preparation-scope-mismatch')
+        require(type(proof.boot_id) is str and 0 < len(proof.boot_id) <= 128
+                and proof.boot_id.isascii() and not any(c.isspace() for c in proof.boot_id)
+                and type(proof.journal_revision) is str
+                and 0 < len(proof.journal_revision) <= 128
+                and hex_pin(proof.journal_sha256), 'invalid-preparation-reference')
+        require(type(proof.original) is tuple and len(proof.original) == len(TIMERS),
+                'invalid-preparation-original')
+        for state, (name, pin) in zip(proof.original, self.pins.timer_sha256):
+            require(type(state) is preparation.OriginalTimer and state.name == name
+                    and state.pin == pin and type(state.active) is bool,
+                    'invalid-preparation-original')
+        host_units = ('cron.service', 'apt-daily.timer', 'apt-daily-upgrade.timer')
+        require(type(proof.host_original) is tuple and len(proof.host_original) == 3,
+                'invalid-preparation-host-original')
+        for row, unit in zip(proof.host_original, host_units):
+            require(type(row) is tuple and len(row) == 3 and row[0] == unit
+                    and all(type(v) is str for v in row)
+                    and row[1:] in (('inactive', 'dead'),
+                                   ('active', 'running' if unit == 'cron.service' else 'waiting')),
+                    'invalid-preparation-host-original')
+        reference = preparation.reference(proof)
+        raw = encode(reference)
+        require(self._preparation_reference is None or raw == self._preparation_reference,
+                'preparation-reference-drift')
+        authenticated = self._call(self.preparation_validator, proof)
+        require(type(authenticated) is preparation.Prepared and authenticated == proof,
+                'authenticated-preparation-required')
+        return reference
 
     def _call(self, fn, *args):
         try:
@@ -223,6 +267,8 @@ class Fence:
 
     def _gate(self):
         require(not self.failed, 'manual-reconcile-required')
+        if self._prepared_attempted:
+            self._prepared_reference()
         proof = self._call(self.external.check, self.owner, self.pins)
         require(type(proof) is FenceEvidence and type(proof.pins) is Pins
                 and proof.owner == self.owner and proof.pins == self.pins
@@ -257,12 +303,21 @@ class Fence:
         return result.states
 
     def _record(self, stage, before, guard_entry=None):
-        return {'schema': 1, 'owner': self.owner, 'pins': {
+        reference = self._prepared_reference() if self._prepared_attempted else None
+        if self._prepared_attempted:
+            require(before == tuple(TimerState(s.name, s.pin, s.active, True)
+                                    for s in self.preparation.original),
+                    'preparation-original-mismatch')
+        record = {'schema': 2 if self._prepared_attempted else 1,
+            'owner': self.owner, 'pins': {
             'lock_id': self.pins.lock_id, 'policy': self.pins.policy_sha256,
             'scope': self.pins.writer_scope_sha256, 'timers': self.pins.timer_sha256},
             'guard_sha256': sha(self.guard), 'guard_revision':
             guard_entry.revision if guard_entry else None,
             'before': [s.active for s in before], 'stage': stage}
+        if self._prepared_attempted:
+            record['preparation'] = reference
+        return record
 
     def _write(self, path, expected, raw):
         self._gate()
@@ -345,6 +400,40 @@ class Fence:
         self._journal(journal, 'armed', before, guard)
         return self.verify()
 
+    def arm_prepared(self, proof, validator):
+        """Authenticate durable PREP and current quiet state; never stop/rebase timers.
+
+        validator(proof) must freshly authenticate the root-owned durable PREP,
+        boot and all six currently inactive, idle timers, returning the same
+        Prepared value, not a boolean. No retries or journal adoption.
+        """
+        require(not self.failed and not self._prepared_attempted,
+                'manual-reconcile-required')
+        self._prepared_attempted = True
+        try:
+            require(callable(validator), 'authenticated-preparation-required')
+            self.preparation, self.preparation_validator = proof, validator
+            self._preparation_reference = encode(self._prepared_reference())
+            self._gate()
+            require(self._read(JOURNAL) is None, 'existing-transaction')
+            require(self._read(GUARD) is None, 'existing-guard')
+            current = self._timers()
+            require(all(s.active is False and s.idle is True for s in current),
+                    'prepared-timers-must-be-quiet')
+            # idle describes CURRENT proven quiet, not the historical capture.
+            before = tuple(TimerState(s.name, s.pin, s.active, True)
+                           for s in proof.original)
+            journal = self._journal(None, 'guard-write-intent', before)
+            guard = self._write(GUARD, None, self.guard)
+            journal = self._journal(journal, 'guard-written', before, guard)
+            self._observe(journal, guard, current)
+            self._observe(journal, guard, current)
+            self._journal(journal, 'armed', before, guard)
+            return self.verify()
+        except BaseException:
+            self.failed = True
+            raise
+
     def verify(self):
         """Fresh attributed observation; no mutation and no exclusion-by-file claim."""
         journal, guard, before = self._load()
@@ -355,6 +444,7 @@ class Fence:
 
     def release(self, success_proof):
         """No retries. Restore ONLY original active allowed timers, then CAS delete."""
+        require(not self._prepared_attempted, 'prepared-two-phase-release-required')
         current = self.verify()
         require(type(success_proof) is SuccessProof
                 and type(success_proof.verification) is Verification

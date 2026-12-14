@@ -119,6 +119,7 @@ def path_ok(path):
 
 
 class Exclusion:
+    PREPARATION_PROTOCOL = 2
     @sanitized
     def __init__(self, manifest, approved_sha256, *, pins, host_pins,
                  source_reader, directory_reader, binary_reader, lock,
@@ -126,7 +127,7 @@ class Exclusion:
                  helper_identity, proxy, api, timer_reader, worker_inventory,
                  guard_store, evo_store, release_journal, completion_check,
                  deadline, supervision_check, clock=time.monotonic,
-                 idle_boundary_reader=None):
+                 idle_boundary_reader=None, preparation=None, preparation_check=None):
         m.require(type(manifest) is dict and m.hex_pin(approved_sha256)
                   and m.sha(m.encode(manifest)) == approved_sha256,
                   'exclusion-unapproved-manifest')
@@ -214,6 +215,19 @@ class Exclusion:
         self.admin_seen = False
         self.entries = {}
         self.before, self.fence_journal = None, None
+        m.require((preparation is None and preparation_check is None) or
+                  (preparation is not None and callable(preparation_check)),
+                  'exclusion-preparation-binding')
+        self.preparation, self.preparation_check = preparation, preparation_check
+
+    def _preparation(self):
+        if self.preparation is None:
+            return None
+        from operational_preparation import Prepared, reference
+        proof = self.preparation
+        m.require(type(proof) is Prepared and proof.owner == self.owner and proof.pins == self.pins
+                  and self.preparation_check(proof) == proof, 'exclusion-preparation-unproven')
+        return reference(proof)
 
     def _boundary(self):
         m.require(threading.current_thread() is self.thread and self.clock() < self.end
@@ -366,7 +380,7 @@ class Exclusion:
                   and len(snap.states) == len(m.TIMERS) and snap.whatsapp_timer_off is True
                   and snap.worker_off is True, 'exclusion-timer-snapshot')
         for state, (name, pin) in zip(snap.states, self.pins.timer_sha256):
-            allowed = (False, True) if self.armed is None else (False,)
+            allowed = (False, True) if self.armed is None and self.preparation is None else (False,)
             if release is not None:
                 if name in release['started']:
                     allowed = (True,)
@@ -381,7 +395,8 @@ class Exclusion:
         if value is None:
             return None
         m.require(self.armed is not None and self.proof is not None and type(value) is dict
-                  and value.get('schema') == 1 and value.get('owner') == self.owner
+                  and value.get('schema') == (2 if self.preparation is not None else 1)
+                  and value.get('owner') == self.owner
                   and p.same(value.get('pins'), asdict(self.pins))
                   and p.same(value.get('proof'), asdict(self.proof))
                   and value.get('evo_path') == h.EVO_GUARD
@@ -390,6 +405,9 @@ class Exclusion:
                       'timer-start-confirmed', 'released')
                   and value.get('deleted') in ([], ['evo'], ['evo', 'admin'])
                   and self.complete(self.proof) is True, 'exclusion-release-unproven')
+        if self.preparation is not None:
+            m.require(p.same(value.get('preparation'), self._preparation()),
+                      'exclusion-release-preparation-drift')
         for label in ('admin', 'evo'):
             item = self.entries.get(label)
             m.require(item is not None and p.same(value.get(label), dict(
@@ -484,6 +502,7 @@ class Exclusion:
 
     @sanitized
     def check(self, owner, pins):
+        self._preparation()
         m.require(owner == self.owner and type(pins) is m.Pins and pins == self.pins,
                   'exclusion-pins-drift')
         self._boundary()
@@ -523,6 +542,10 @@ class Exclusion:
             policy=self.pins.policy_sha256, scope=self.pins.writer_scope_sha256,
             timers=self.pins.timer_sha256), guard_sha256=m.sha(guard.data),
             guard_revision=guard.revision, before=before, stage='armed')
+        if self.preparation is not None:
+            expected.update(schema=2, preparation=self._preparation())
+            m.require(before == [s.active for s in self.preparation.original],
+                      'exclusion-preparation-original-drift')
         m.require(journal.data == m.encode(expected), 'exclusion-armed-journal')
         self.fence_journal = journal
         self.before = tuple(m.TimerState(name, pin, active, True)
