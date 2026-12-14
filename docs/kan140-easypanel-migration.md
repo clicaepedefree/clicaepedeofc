@@ -1,5 +1,33 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Reteste PREP e diagnostico - 14/12/2026
+
+O PR192 foi mergeado e a biblioteca completa, com protocolo2, foi instalada
+em diretorio imutavel separado. Preflight real passou em5.514s (103 fontes,
+seis timers,16 unidades de jobs). A unica Execute interrompeu em40.235s no PREP:
+backup.timer com stop confirmado e monitor.timer com intencao persistida, mas
+ainda ativo. Nao houve pausa do host, guardas ou corte. O aceite NAO passou.
+
+Reconciliacao manual revisada restaurou somente o timer de backup. Observadores
+independentes confirmaram os nove estados originais, tres servicos saudaveis
+e bot/webhook/worker/chamadas desligados. O journal PREP e o recibo da falha
+permanecem preservados; nao apagar, adotar, repetir a transacao ou converter
+a reconciliacao em resultado de ensaio aprovado. KAN162 continua bloqueando140.
+
+A causa original foi descartada pelo `from None` do adapter. O boundary agora
+preserva a cadeia interna e retorna apenas tipos exatos aprovados, tres codigos
+literais de diagnostico e ate oito localizacoes autenticadas por excecao, no
+maximo seis excecoes. Mensagens, argumentos, nomes de classes desconhecidas,
+credenciais, locals e argv nunca sao serializados. O codigo externo e o tracking
+permanecem iguais; nenhuma gate, agenda, tentativa ou restauracao foi flexibilizada.
+
+Esse ajuste corrige a perda diagnostica, NAO identifica retrospectivamente a
+causa nem comprova a manutencao. Uma coleta posterior somente leitura observou
+uma mudanca de fila entre leituras, mas isso nao prova a excecao original.
+Antes de novo ensaio, revisar a causa, o estado duravel e a reconciliacao da
+transacao anterior; exigir bundle atualizado/revisado e nova janela exclusiva.
+Os launchers e a biblioteca anteriores permanecem imutaveis e nao recebem overlays.
+
 ## KAN-162: preparacao antes da manutencao - 14/12/2026
 
 A observacao de 11/12 encontrou `bootstrap-queued-job` durante a construcao:

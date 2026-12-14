@@ -91,7 +91,7 @@ class Preparation:
             self.failed = True
             if isinstance(exc, m.Rejected):
                 raise
-            raise m.Rejected('preparation-adapter-failed-manual-reconcile') from None
+            raise m.Rejected('preparation-adapter-failed-manual-reconcile') from exc
         except BaseException:
             self.failed = True
             raise

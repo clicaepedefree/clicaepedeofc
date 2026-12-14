@@ -467,12 +467,27 @@ class PreparationTests(unittest.TestCase):
         def effect(unit):
             raise OSError('fixture-private-adapter-detail')
         f.effect = effect
-        with self.assertRaisesRegex(m.Rejected, '^preparation-adapter-failed-manual-reconcile$'):
+        with self.assertRaisesRegex(m.Rejected, '^preparation-adapter-failed-manual-reconcile$') as caught:
             f.prep.run()
+        self.assertIs(type(caught.exception.__cause__), OSError)
+        self.assertIsNotNone(caught.exception.__cause__.__traceback__)
         self.assertEqual(json.loads(f.entry.data)['progress'][0], 'stop-intent')
         with self.assertRaises(m.Rejected):
             f.prep.run()
         self.assertEqual(len(f.host.commands), 1)
+
+    def test_unknown_adapter_cause_is_retained_without_stringification(self):
+        class PrivateFailure(Exception):
+            def __str__(self):
+                raise AssertionError('must not stringify adapter exception')
+        f = Fixture()
+        error = PrivateFailure('PRIVATE adapter payload')
+        f.prep.eligibility = lambda original: (_ for _ in ()).throw(error)
+        with self.assertRaises(m.Rejected) as caught:
+            f.prep.run()
+        self.assertIs(caught.exception.__cause__, error)
+        self.assertTrue(f.prep.failed)
+        self.assertEqual(f.host.commands, [])
 
     def test_constructor_requires_explicit_runtime_adapters_and_valid_bounds(self):
         f = Fixture()
