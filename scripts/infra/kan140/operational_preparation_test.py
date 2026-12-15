@@ -109,6 +109,41 @@ class Fixture:
 
 
 class PreparationTests(unittest.TestCase):
+    def test_group_intents_precede_single_effect_and_partial_result_never_replays(self):
+        from unittest.mock import Mock
+        for outcome in ('partial', 'timeout', 'success'):
+            with self.subTest(outcome=outcome):
+                f = Fixture()
+                f.host.set_active(m.TIMERS[1], False)
+                expected = tuple(n for n in m.TIMERS if n != m.TIMERS[1])
+                def stop(units):
+                    self.assertEqual(units, expected)
+                    self.assertFalse(f.held)
+                    self.assertEqual(f.before_count, 1)
+                    self.assertEqual(f.history[-1]['progress'], [
+                        'stop-intent' if n in expected else 'original-inactive' for n in m.TIMERS])
+                    for unit in units:
+                        f.host.set_active(unit, False)
+                        if outcome == 'partial':
+                            return
+                        if outcome == 'timeout':
+                            raise TimeoutError()
+                runner = Mock()
+                runner.stop_group.side_effect = stop
+                f.prep = f.make(runner=runner, group_stop=True)
+                if outcome == 'success':
+                    proof = f.prep.run()
+                    self.assertFalse(proof.original[1].active)
+                    self.assertEqual(f.history[-1]['progress'].count('stop-confirmed'), len(expected))
+                else:
+                    with self.assertRaises(m.Rejected):
+                        f.prep.run()
+                    with self.assertRaises(m.Rejected):
+                        f.prep.run()
+                    self.assertEqual(f.history[-1]['progress'].count('stop-intent'), len(expected))
+                runner.stop_group.assert_called_once_with(expected)
+                runner.assert_not_called()
+
     def test_real_originals_intents_confirmations_and_full_reference(self):
         f = Fixture()
         f.host.set_active(m.TIMERS[1], False)

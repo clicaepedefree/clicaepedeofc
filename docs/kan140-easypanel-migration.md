@@ -1,5 +1,22 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## KAN-162: pausa conjunta dos timers do aplicativo
+
+Na tentativa 192, os quatro servicos de frequencia curta iniciaram entre
+0,70 e 0,73 segundo antes do recibo de falha, depois da pausa do backup.
+Isso comprova concorrencia, nao a causa da excecao perdida. O PR193 preserva
+o diagnostico em novas execucoes.
+
+O operador agora grava em uma unica revisao as intencoes de todos os timers
+do aplicativo originalmente ativos. Fora da lock emite um unico pedido de
+parada, sem incluir servicos, cron, APT, WhatsApp ou billing. Isso elimina
+as gravacoes e leituras entre pedidos de parada, mas nao torna o systemd
+atomico. Um erro ou resultado parcial mantem todas as intencoes sem confirmacao:
+conferir cada unidade contra a origem antes de qualquer reconciliacao manual.
+Nao repetir o comando. A confirmacao requer observar cada timer inativo;
+a drenagem, a prova de ociosidade e a retomada individual permanecem obrigatorias.
+Essa alteracao nao autoriza reutilizar o journal da tentativa anterior.
+
 ## Reteste PREP e diagnostico - 14/12/2026
 
 O PR192 foi mergeado e a biblioteca completa, com protocolo2, foi instalada

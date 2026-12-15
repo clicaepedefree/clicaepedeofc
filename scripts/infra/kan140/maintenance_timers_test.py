@@ -422,7 +422,19 @@ class RunnerTests(unittest.TestCase):
                     runner(action, unit)
             spawn.assert_not_called()
 
-    def invoke(self, action='show', chunks=None, wait_error=None, clock=None):
+    def test_group_stop_is_one_command_only_for_canonical_app_timers(self):
+        units = m.ALLOWED_TIMERS[::2]
+        _, spawn, _ = self.invoke(group=units)
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[0][4:], ['stop', *units])
+        with patch.object(m.subprocess, 'Popen') as spawn:
+            for invalid in ((), list(units), units[::-1], units + units, (m.WHATSAPP,),
+                            ('kan135-billing.timer',), ('kan133-monitor.service',), ('--all',)):
+                with self.assertRaises(m.Rejected):
+                    m.FixedSystemctlRunner().stop_group(invalid)
+            spawn.assert_not_called()
+
+    def invoke(self, action='show', chunks=None, wait_error=None, clock=None, group=None):
         process = MagicMock()
         process.stdout.fileno.return_value = 10
         process.stderr.fileno.return_value = 11
@@ -440,7 +452,8 @@ class RunnerTests(unittest.TestCase):
                 patch.object(m.os, 'read', side_effect=chunks or [b'Id=test\n', b'']), \
                 patch.object(m.time, 'monotonic', side_effect=clock or [0, 0, 0, 0]):
             factory.return_value.__enter__.return_value = selector
-            result = m.FixedSystemctlRunner()(action, m.ALLOWED_TIMERS[0])
+            runner = m.FixedSystemctlRunner()
+            result = runner(action, m.ALLOWED_TIMERS[0]) if group is None else runner.stop_group(group)
         return result, spawn, process
 
     def test_fixed_argv_clean_environment_and_time_bound(self):

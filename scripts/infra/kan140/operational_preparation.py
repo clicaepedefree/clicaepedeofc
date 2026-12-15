@@ -51,7 +51,10 @@ class Preparation:
     def __init__(self, *, scope, pins, owner, boot_id, host_capture,
                  capture_timer, strict_read, journal_read, journal_write,
                  runner, eligibility, lock, before_effect, clock, sleep,
-                 deadline, poll_seconds=0.1):
+                 deadline, poll_seconds=0.1, group_stop=False):
+        m.require(type(group_stop) is bool and (not group_stop or callable(
+            getattr(runner, 'stop_group', None))), 'preparation-group-runner-required')
+        self.group_stop = group_stop
         m.require(type(pins) is m.Pins and type(pins.lock_id) is str
                   and 0 < len(pins.lock_id) <= 128
                   and m.hex_pin(pins.policy_sha256)
@@ -189,11 +192,12 @@ class Preparation:
         self._gate()
         progress = ['pending' if s.active else 'original-inactive' for s in self.original]
         entry = self._save(None, progress, 'captured')
-        for i, original in enumerate(self.original):
-            if not original.active:
-                continue
+        active = tuple(i for i, timer in enumerate(self.original) if timer.active)
+        groups = (active,) if self.group_stop and active else tuple((i,) for i in active)
+        for group in groups:
             self._gate()
-            progress[i] = 'stop-intent'
+            for i in group:
+                progress[i] = 'stop-intent'
             entry = self._save(entry, progress, 'stopping')
             self._gate()
             m.require(self._read() == entry, 'preparation-journal-drift')
@@ -204,12 +208,17 @@ class Preparation:
             self._gate()
             m.require(self._read() == entry, 'preparation-journal-drift')
             self._outside()
-            self.runner('stop', original.name)
+            if self.group_stop:
+                self.runner.stop_group(tuple(self.original[i].name for i in group))
+            else:
+                self.runner('stop', self.original[group[0]].name)
             self._gate()
             current = self._snapshot(self.capture_timer)
-            m.require(current.states[i].active is False, 'preparation-stop-unconfirmed')
+            # A multi-unit command is not atomic. Never infer success from its exit code.
+            m.require(all(not current.states[i].active for i in group), 'preparation-stop-unconfirmed')
             self._gate()
-            progress[i] = 'stop-confirmed'
+            for i in group:
+                progress[i] = 'stop-confirmed'
             entry = self._save(entry, progress, 'stopping')
         # Only known, classified work may drain. No STOP or other mutation retries.
         while True:

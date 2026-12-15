@@ -75,10 +75,15 @@ class PreparedWorld:
         self.stops.append(unit)
         self.f.commands.append(('stop', unit))
 
+    def stop_group(self, units):
+        assert units == tuple(s.name for s in self.original if s.active)
+        for unit in units:
+            self.runner('stop', unit)
+
     def prepare(self):
         with patch.object(native, 'Runtime', return_value=self.bindings), \
                 patch.object(native, 'RootJournal', return_value=self), \
-                patch.object(schedule.timers, 'FixedSystemctlRunner', return_value=self.runner), \
+                patch.object(schedule.timers, 'FixedSystemctlRunner', return_value=Mock(stop_group=self.stop_group)), \
                 patch.object(schedule.time, 'sleep', side_effect=self.f.sleep):
             proof = self.env.prepare()
         f = self.f

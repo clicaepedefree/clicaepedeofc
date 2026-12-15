@@ -61,16 +61,26 @@ TIMEOUT = 5
 class FixedSystemctlRunner:
     """Linux-only bounded pipe transport; arguments cannot carry arbitrary verbs."""
 
+    def stop_group(self, units):
+        require(type(units) is tuple and 0 < len(units) <= len(ALLOWED_TIMERS)
+                and all(type(u) is str for u in units)
+                and units == tuple(u for u in ALLOWED_TIMERS if u in units),
+                'systemctl-stop-group-denied')
+        return self._invoke('stop', units)
+
     def __call__(self, action, unit):
         require(type(unit) is str and type(action) is str and
                 ((action == 'show' and unit in UNITS) or
                  (action in ('stop', 'start') and unit in ALLOWED_TIMERS)),
                 'systemctl-command-denied')
+        return self._invoke(action, (unit,))
+
+    def _invoke(self, action, units):
         argv = ['/usr/bin/systemctl', '--system', '--no-pager', '--no-ask-password',
                 action]
         if action == 'show':
             argv.append('--property=' + ','.join(PROPERTIES))
-        argv.append(unit)
+        argv.extend(units)
         process = None
         try:
             process = subprocess.Popen(
