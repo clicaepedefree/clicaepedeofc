@@ -133,7 +133,7 @@ class Environment:
             scope=self.scope, owner=self.scope.owner, pins=self.scope.pins, boot_id=bindings.boot_id,
             host_capture=bindings.host_capture, capture_timer=bindings.capture,
             strict_read=bindings.strict_read, journal_read=journal.read, journal_write=journal.write,
-            runner=timers.FixedSystemctlRunner(), eligibility=bindings.eligibility,
+            runner=timers.FixedSystemctlRunner(), eligibility=bindings.eligibility, group_stop=True,
             lock=self.lock, before_effect=self._preparation_effect,
             deadline=self.end, clock=self.clock, sleep=time.sleep)
         self.prepared = self.preparation.run()
