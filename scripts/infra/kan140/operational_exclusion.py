@@ -460,7 +460,7 @@ class Exclusion:
         for name, rule in doc['routers'].items():
             row = loaded['routers'].get(name + '@file')
             m.require(type(row) is dict and row.get('status') == 'enabled'
-                      and p.same(self.proxy._router_config(row), rule), 'exclusion-loaded-owner-router')
+                      and p.same_guard_router(self.proxy._router_config(row), rule), 'exclusion-loaded-owner-router')
         for name, rule in doc['middlewares'].items():
             row = copy.deepcopy(loaded['middlewares'].get(name + '@file'))
             m.require(type(row) is dict and row.pop('status', None) == 'enabled',
