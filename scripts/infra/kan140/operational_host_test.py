@@ -427,7 +427,6 @@ class BoundaryTests(unittest.TestCase):
 
         for failure, error, absent, second, expected in (
                 ('stat', FileNotFoundError, True, ['43'], None),
-                ('stat', FileNotFoundError, True, ['42'], m.Rejected),
                 ('stat', FileNotFoundError, False, [], FileNotFoundError),
                 ('stat', FileNotFoundError, PermissionError, [], PermissionError),
                 ('second-stat', FileNotFoundError, True, [], FileNotFoundError),
@@ -448,6 +447,18 @@ class BoundaryTests(unittest.TestCase):
                 else:
                     self.assertEqual([p.pid for p in h.read_processes()], [43])
                 self.assertEqual(inventory.call_count, 2 if second else 1)
+
+    def test_proc_consecutive_exits_require_a_complete_bounded_scan(self):
+        with patch.object(h.sys, 'platform', 'linux'), \
+                patch.object(h.os, 'geteuid', return_value=0, create=True), \
+                patch.object(h, '_read_process_snapshot', side_effect=[None, None, ('fresh',)]) as scan:
+            self.assertEqual(h.read_processes(), ('fresh',))
+            self.assertEqual(scan.call_count, 3)
+            scan.reset_mock(side_effect=True)
+            scan.return_value = None
+            with self.assertRaisesRegex(m.Rejected, 'host-process-unstable'):
+                h.read_processes()
+            self.assertEqual(scan.call_count, 8)
 
     def test_proc_rescan_shares_original_deadline(self):
         with patch.object(h.sys, 'platform', 'linux'), \

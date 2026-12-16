@@ -5,9 +5,11 @@
 No ensaio apos o PR 194, os seis timers pararam, mas a abertura inicial
 de /proc/<pid>/stat falhou com FileNotFoundError antes da pausa do host.
 Somente se lstat tambem confirmar a ausencia do diretorio desse PID,
-descartar todo o inventario parcial e enumerar /proc de novo uma unica
-vez, dentro dos cinco segundos originais. Falhas posteriores, reutilizacao
-de PID ou nova instabilidade bloqueiam a operacao. Nao repetir comandos
+descartar todo o inventario parcial. O ensaio 195 chegou a evo-intent,
+mas duas enumeracoes consecutivas perderam processos antes do primeiro
+stat. Limitar a oito enumeracoes no total dentro dos mesmos cinco segundos.
+Exigir uma leitura completa. Falhas posteriores, reutilizacao de PID ou
+esgotamento dos limites bloqueiam a operacao. Nao repetir comandos
 de manutencao. A recuperacao manual dos timers nao aprova o ensaio;
 preservar o journal e reconciliar antes de qualquer nova tentativa.
 
