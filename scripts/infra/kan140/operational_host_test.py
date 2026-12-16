@@ -412,6 +412,52 @@ class BoundaryTests(unittest.TestCase):
                     self.assertEqual(ps[0].start,'100')
                     self.assertIn('sleep 99; docker system prune -af',ps[0].argv)
 
+    def test_proc_inventory_restarts_only_before_first_stat_on_confirmed_exit(self):
+        @contextmanager
+        def scan(*args):
+            yield (SimpleNamespace(name=pid) for pid in next(scans))
+
+        def opened(path, *args):
+            if path.parent.name == '42':
+                if path.name == failure:
+                    raise error
+                if failure == 'second-stat' and path.name == 'stat' and next(stat_reads) == 2:
+                    raise FileNotFoundError
+            return io.BytesIO(b'42 (sh) S ' + b'0 ' * 19 if path.name == 'stat' else b'')
+
+        for failure, error, absent, second, expected in (
+                ('stat', FileNotFoundError, True, ['43'], None),
+                ('stat', FileNotFoundError, True, ['42'], m.Rejected),
+                ('stat', FileNotFoundError, False, [], FileNotFoundError),
+                ('stat', FileNotFoundError, PermissionError, [], PermissionError),
+                ('second-stat', FileNotFoundError, True, [], FileNotFoundError),
+                ('stat', PermissionError, True, [], PermissionError),
+                ('cmdline', FileNotFoundError, True, [], FileNotFoundError)):
+            scans = iter((['41', '42'], second))
+            stat_reads = iter((1, 2))
+            probe_error = FileNotFoundError if absent is True else absent or None
+            with self.subTest(failure=failure, expected=expected), \
+                    patch.object(h.sys, 'platform', 'linux'), \
+                    patch.object(h.os, 'geteuid', return_value=0, create=True), \
+                    patch.object(h.os, 'scandir', side_effect=scan) as inventory, \
+                    patch.object(Path, 'open', opened), \
+                    patch.object(Path, 'lstat', side_effect=probe_error):
+                if expected:
+                    with self.assertRaises(expected):
+                        h.read_processes()
+                else:
+                    self.assertEqual([p.pid for p in h.read_processes()], [43])
+                self.assertEqual(inventory.call_count, 2 if second else 1)
+
+    def test_proc_rescan_shares_original_deadline(self):
+        with patch.object(h.sys, 'platform', 'linux'), \
+                patch.object(h.os, 'geteuid', return_value=0, create=True), \
+                patch.object(h.time, 'monotonic', side_effect=[10, 14, 15]), \
+                patch.object(h, '_read_process_snapshot', side_effect=[None, ()]) as scan:
+            with self.assertRaisesRegex(m.Rejected, 'host-process-timeout'):
+                h.read_processes()
+            self.assertEqual([c.args for c in scan.call_args_list], [(15,), (15,)])
+
     def test_shared_lock_depth_is_not_ownership(self):
         runtime = SimpleNamespace(_lock_depth=1)
         lock = h.SharedLock(SimpleNamespace(ROOT=Path('/var/lib/clicaepede/kan133')),
