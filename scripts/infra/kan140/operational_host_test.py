@@ -412,13 +412,15 @@ class BoundaryTests(unittest.TestCase):
                     self.assertEqual(ps[0].start,'100')
                     self.assertIn('sleep 99; docker system prune -af',ps[0].argv)
 
-    def test_proc_inventory_restarts_only_before_first_stat_on_confirmed_exit(self):
+    def test_proc_inventory_restarts_only_on_confirmed_exit(self):
         @contextmanager
         def scan(*args):
             yield (SimpleNamespace(name=pid) for pid in next(scans))
 
         def opened(path, *args):
             if path.parent.name == '42':
+                if failure == 'exe' and path.name == 'cmdline':
+                    return io.BytesIO(b'/bin/sh\0')
                 if path.name == failure:
                     raise error
                 if failure == 'second-stat' and path.name == 'stat' and next(stat_reads) == 2:
@@ -429,13 +431,24 @@ class BoundaryTests(unittest.TestCase):
                 ('stat', FileNotFoundError, True, ['43'], None),
                 ('stat', FileNotFoundError, False, [], FileNotFoundError),
                 ('stat', FileNotFoundError, PermissionError, [], PermissionError),
-                ('second-stat', FileNotFoundError, True, [], FileNotFoundError),
+                ('second-stat', FileNotFoundError, True, ['43'], None),
+                ('second-stat', FileNotFoundError, False, [], FileNotFoundError),
+                ('exe', FileNotFoundError, True, ['43'], None),
+                ('exe', FileNotFoundError, False, [], FileNotFoundError),
+                ('exe', ProcessLookupError, True, ['43'], None),
+                ('exe', ProcessLookupError, False, [], ProcessLookupError),
+                ('exe', PermissionError, True, [], PermissionError),
+                ('exe', FileNotFoundError, PermissionError, [], PermissionError),
+                ('cgroup', ProcessLookupError, True, ['43'], None),
+                ('cgroup', ProcessLookupError, False, [], ProcessLookupError),
                 ('stat', PermissionError, True, [], PermissionError),
-                ('cmdline', FileNotFoundError, True, [], FileNotFoundError)):
+                ('cmdline', FileNotFoundError, True, ['43'], None),
+                ('cmdline', FileNotFoundError, False, [], FileNotFoundError)):
             scans = iter((['41', '42'], second))
             stat_reads = iter((1, 2))
             probe_error = FileNotFoundError if absent is True else absent or None
-            with self.subTest(failure=failure, expected=expected), \
+            with self.subTest(failure=failure, error=error, absent=absent), \
+                    patch.object(h.os, 'readlink', side_effect=error), \
                     patch.object(h.sys, 'platform', 'linux'), \
                     patch.object(h.os, 'geteuid', return_value=0, create=True), \
                     patch.object(h.os, 'scandir', side_effect=scan) as inventory, \
