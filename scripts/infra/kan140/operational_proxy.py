@@ -123,6 +123,17 @@ def same(left, right):
     return encode(left) == encode(right)
 
 
+def same_guard_router(config, expected):
+    # Traefik rawdata qualifies local middleware references with their provider.
+    # Compare a second exact shape only for our two file-backed deny guards.
+    if same(config, expected):
+        return True
+    refs = expected.get('middlewares')
+    if refs not in (['kan140-evolution-maintenance-owner'], ['kan140-api-maintenance-owner']):
+        return False
+    return same(config, dict(expected, middlewares=[refs[0] + '@file']))
+
+
 def running(item, *, health_required=False):
     state = item['State']
     require(state.get('Running') is True and state.get('Restarting') is False

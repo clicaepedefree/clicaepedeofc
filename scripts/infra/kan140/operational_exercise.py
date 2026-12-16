@@ -206,7 +206,7 @@ class ConvergentStore:
                 continue
             row = observation.routers[key]
             m.require(type(row) is dict and row.get('status') == 'enabled'
-                      and x.p.same(x.p.ExternalCheck._router_config(None, row), expected),
+                      and x.p.same_guard_router(x.p.ExternalCheck._router_config(None, row), expected),
                       'convergence-foreign-loaded-router')
             remaining = True
         for name, expected in doc['middlewares'].items():

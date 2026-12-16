@@ -9,6 +9,7 @@ import json
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import unittest
 from unittest.mock import patch
@@ -596,6 +597,39 @@ class ExerciseTests(unittest.TestCase):
                 with self.assertRaises(m.Rejected):
                     f.exercise.release.extra.delete(h.EVO_GUARD, f.exercise.release.entry)
                 self.assertEqual(before, (f.commands, f.events, f.delete_attempts))
+
+    def test_qualified_file_guard_references_in_loaded_config(self):
+        f = SyntheticFixture()
+        original = f.fx.loaded
+        seen = set()
+        def qualified(*args):
+            frame = original(*args)
+            for name, row in frame['routers'].items():
+                if '-maintenance-' in name and name.endswith('@file'):
+                    row['middlewares'] = [ref + '@file' for ref in row['middlewares']]
+                    seen.add(name)
+            return frame
+        f.fx.loaded = qualified
+        f.exercise.run()
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(f.exercise.phase, 'completed')
+
+    def test_convergence_rejects_other_providers_and_rule_drift(self):
+        for guard in (h.evo_guard, m.guard_bytes):
+            data = guard('a' * 32)
+            doc = json.loads(data)['http']
+            for name, expected in doc['routers'].items():
+                ref = expected['middlewares'][0]
+                row = dict(expected, status='enabled', middlewares=[ref + '@file'])
+                frame = SimpleNamespace(routers={name + '@file': row}, middlewares={})
+                entry = SimpleNamespace(data=data)
+                self.assertFalse(e.ConvergentStore._absent(frame, entry))
+                for changes in (dict(middlewares=[ref + '@docker']), dict(middlewares=[ref + '@file@file']),
+                                dict(middlewares=[ref + '@file', ref]), dict(middlewares=['other@file']),
+                                dict(priority=1), dict(rule='Host(`other`)')):
+                    frame.routers[name + '@file'] = dict(row, **changes)
+                    with self.assertRaisesRegex(m.Rejected, 'foreign-loaded-router'):
+                        e.ConvergentStore._absent(frame, entry)
 
     def test_partial_loaded_removal_waits_for_both_routers_and_middleware(self):
         f = SyntheticFixture()
