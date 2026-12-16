@@ -248,12 +248,23 @@ class FixedHostRunner:
 def read_processes():
     """Read-only bounded /proc inventory, including sleeping queued shells.
 
-    Failure, disappearance or PID reuse blocks, never skips. This snapshot is
+    Never skip a PID or merge two scans. Only a vanished directory before
+    opening the first stat permits one fresh inventory. This snapshot is
     not exclusion: policy must continuously exclude new/manual/queued writers.
     Caller supervises callback deadlines, including a potentially stalled FS.
     """
     m.require(sys.platform == 'linux' and os.geteuid() == 0, 'host-linux-root-required')
     deadline = time.monotonic() + 5
+    snapshot = _read_process_snapshot(deadline)
+    if snapshot is None:
+        m.require(time.monotonic() < deadline, 'host-process-timeout')
+        snapshot = _read_process_snapshot(deadline)
+    m.require(snapshot is not None, 'host-process-unstable')
+    m.require(time.monotonic() < deadline, 'host-process-timeout')
+    return snapshot
+
+
+def _read_process_snapshot(deadline):
     result = []
     with os.scandir('/proc') as entries:
         for entry in entries:
@@ -262,16 +273,24 @@ def read_processes():
                 continue
             m.require(len(result) < 8192, 'host-process-limit')
             path = Path('/proc') / entry.name
-            def read(name):
-                with (path / name).open('rb') as source:
+            def read(source):
+                with source:
                     data = source.read(65537)
                 m.require(len(data) <= 65536, 'host-process-size')
                 return data
-            before = read('stat')
-            argv = tuple(p.decode('utf8', 'strict') for p in read('cmdline').split(b'\0') if p)
-            group = read('cgroup').decode('ascii')
+            try:
+                first = (path / 'stat').open('rb')
+            except FileNotFoundError:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    return None
+                raise
+            before = read(first)
+            argv = tuple(p.decode('utf8', 'strict') for p in read((path / 'cmdline').open('rb')).split(b'\0') if p)
+            group = read((path / 'cgroup').open('rb')).decode('ascii')
             exe = os.readlink(path / 'exe') if argv else ''
-            after = read('stat')
+            after = read((path / 'stat').open('rb'))
             identity = lambda raw: raw.rsplit(b')', 1)[1].split()[19]
             m.require(identity(before) == identity(after), 'host-process-reused')
             result.append(Process(int(entry.name), identity(before).decode('ascii'), argv, exe, group))
