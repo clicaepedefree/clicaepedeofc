@@ -249,19 +249,20 @@ def read_processes():
     """Read-only bounded /proc inventory, including sleeping queued shells.
 
     Never skip a PID or merge two scans. Only a vanished directory before
-    opening the first stat permits one fresh inventory. This snapshot is
+    opening the first stat permits a fresh inventory. This snapshot is
     not exclusion: policy must continuously exclude new/manual/queued writers.
     Caller supervises callback deadlines, including a potentially stalled FS.
     """
     m.require(sys.platform == 'linux' and os.geteuid() == 0, 'host-linux-root-required')
     deadline = time.monotonic() + 5
-    snapshot = _read_process_snapshot(deadline)
-    if snapshot is None:
-        m.require(time.monotonic() < deadline, 'host-process-timeout')
+    # Short-lived processes can exit on consecutive scans. Bound both work
+    # and elapsed time; never retry the enclosing maintenance operation.
+    for _ in range(8):
         snapshot = _read_process_snapshot(deadline)
-    m.require(snapshot is not None, 'host-process-unstable')
-    m.require(time.monotonic() < deadline, 'host-process-timeout')
-    return snapshot
+        m.require(time.monotonic() < deadline, 'host-process-timeout')
+        if snapshot is not None:
+            return snapshot
+    raise m.Rejected('host-process-unstable')
 
 
 def _read_process_snapshot(deadline):
