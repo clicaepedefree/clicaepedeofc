@@ -7,7 +7,7 @@ No Core, migration, route, owner, data, QR, worker or service configuration API.
 
 MAIN supplies fresh trusted bounded adapters, not acknowledgement callbacks.
 An OUTER process supervisor must bound ALL callbacks/filesystem operations and
-the full exercise (<=900s). Clock checks cannot interrupt blocked Python calls.
+the full no-cut exercise (<=1800s). Clock checks cannot interrupt blocked Python calls.
 bootstrap_check(scope, operation) independently authenticates approved scope,
 real lock ownership, current pins, writer/queue exclusion, parent directories and
 human window, WITHOUT calling Exclusion.check or requiring guards already armed.
@@ -297,7 +297,7 @@ class Bootstrap:
                   'exercise-bootstrap-bindings')
         now = clock()
         m.require(type(deadline) in (int, float) and math.isfinite(deadline)
-                  and now < deadline <= now + 900, 'exercise-deadline')
+                  and now < deadline <= now + x.REHEARSAL_DEADLINE, 'exercise-deadline')
         self.scope, self.lock, self.check = scope, lock, bootstrap_check
         self.supervised, self.deadline, self.clock = supervision_check, deadline, clock
         self.poisoned = False

@@ -147,8 +147,21 @@ Os componentes operacionais agora estao compostos em `operational_schedule`:
 ### Sequencia e limites
 
 O chamador deve autenticar o PanelClient por loopback, fornecer manifesto revisado,
-janela humana exclusiva NOVA e GNU timeout externo de ate 900 segundos. Segredos
+janela humana exclusiva e GNU timeout externo de exatamente 1800 segundos. Segredos
 ficam em memoria/stdin; nao usar argv/env, repositorio ou recibos para credenciais.
+
+KAN-162: o ensaio 199 atingiu 880 s durante a retomada, com 4/9 unidades
+restauradas. Apenas para MAINTENANCE_EXERCISE_NO_DATA_CUT com fixture e
+janela exclusiva, usar um prazo monotonicamente fixo de 1780 s desde a
+entrada do operador, supervisor GNU de 1800 s e cliente SSH de 1815 s.
+Os 20 s finais do supervisor sao para finalizar e gravar o recibo.
+Exigir pelo menos 1500 s restantes na admissao e antes do primeiro efeito
+(900 s para a fase protegida e 600 s estimados para liberar e restaurar).
+Essa reserva e um criterio de entrada, nao uma garantia de duracao: nao
+interromper a liberacao por trocar de fase nem renovar o prazo a cada etapa.
+Os limites individuais de comandos, o corte de dados e a transferencia de
+volumes nao mudam. Em caso de interrupcao, conferir os journals e estados reais;
+nao repetir comandos ambiguos.
 
 `Environment.preflight()` e somente leitura: nao adquire backup.lock, cria diretorios
 ou inicia/para servicos. O login/logout administrativo do chamador e um efeito de

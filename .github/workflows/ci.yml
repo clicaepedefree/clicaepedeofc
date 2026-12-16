@@ -39,7 +39,8 @@ jobs:
         run: |
           set -e
           image="$(python3 -c 'import json; print(json.load(open("scripts/infra/kan132/stack.yaml"))["services"]["redis"]["image"])')"
-          docker pull "$image"
+          # Use a clean client configuration for public, digest-pinned images.
+          docker --config "$(mktemp -d "$RUNNER_TEMP/public-pull.XXXXXX")" pull "$image"
           sudo env KAN161_REDIS_INTEGRATION=true python3 -B scripts/infra/kan133/redis-fingerprint.test.py
       - name: Validar CAS e permissoes do guard em arquivos temporarios isolados
         run: |
@@ -61,7 +62,7 @@ jobs:
         run: |
           set -e
           image="$(python3 -c 'import json; print(json.load(open("scripts/infra/kan132/stack.yaml"))["services"]["postgres"]["image"])')"
-          docker pull "$image"
+          docker --config "$(mktemp -d "$RUNNER_TEMP/public-pull.XXXXXX")" pull "$image"
           sudo env KAN140_COMPOSE_MOUNT_INTEGRATION=true python3 -B scripts/infra/kan140/compose_mount_test.py
       - name: Ensaiar copia e retorno de dados sinteticos recentes
         run: |
@@ -101,7 +102,7 @@ jobs:
           test "$(docker info --format '{{.Swarm.LocalNodeState}}')" = inactive
           docker version
           docker swarm init --advertise-addr 127.0.0.1
-          docker pull busybox:1.37.0-musl@sha256:5624bb6777cf469b1fb50ae3f981b15d2715ee2fffaf20b9998cfb7843726835
+          docker --config "$(mktemp -d "$RUNNER_TEMP/public-pull.XXXXXX")" pull busybox:1.37.0-musl@sha256:5624bb6777cf469b1fb50ae3f981b15d2715ee2fffaf20b9998cfb7843726835
           sudo install -d -m 700 /var/lib/kan140-partial183
       - name: Interromper e reconciliar rollback sintetico sem recopia
         run: |

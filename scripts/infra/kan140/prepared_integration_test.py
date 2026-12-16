@@ -17,7 +17,7 @@ from operational_schedule_test import SyntheticWorld
 
 class PreparedWorld:
     def __init__(self, *, all_active=False, all_inactive=False, queued_on_stop=False):
-        self.world = w = SyntheticWorld()
+        self.world = w = SyntheticWorld(deadline=1800)
         self.f = f = w.f
         if all_active:
             f.harness.timers.states = tuple(replace(s, active=True) for s in f.original_timers)
@@ -32,7 +32,7 @@ class PreparedWorld:
         env.scope, env.lock, env.manifest = f.scope, f.lock, f.fx.manifest
         env.runtime = SimpleNamespace(ROOT=Path('/etc/clicaepede/kan140'))
         env.scheduling, env.readers = w.scheduling, w
-        env.clock, env.end = f.clock, 999
+        env.clock, env.end = f.clock, f.bootstrap.deadline
         env.exercise = env.prepared = env.preparation = env.preparation_runtime = None
         env.require_preparation, env.maintenance_attempted = True, False
         env.boundary, env.static_panel = f.supervision_check, Mock(return_value=True)
@@ -147,20 +147,67 @@ class PreparedIntegrationTests(unittest.TestCase):
         self.assertNotIn(('stop', 'cron.service'), fixture.f.commands)
 
     def test_environment_execute_checks_all_nine_final_states(self):
-        fixture = PreparedWorld(queued_on_stop=True)
+        fixture = PreparedWorld(all_active=True, queued_on_stop=True)
         proof = fixture.prepare()
         env, f = fixture.env, fixture.f
         env.prepare = Mock(return_value=proof)
         env.preflight = Mock(return_value={'status': 'observed'})
         env.build = Mock(return_value=f.exercise)
         env.complete = f.host_completion
+        # Deliberately cross the former deadline while the release is in progress.
+        start = f.exercise.release_bindings.runner
+        def slow_start(action, unit):
+            if action == 'start':
+                f.now = max(f.now, 1000)
+            return start(action, unit)
+        f.exercise.release_bindings = replace(f.exercise.release_bindings, runner=slow_start)
         result = env.execute()
+        self.assertGreaterEqual(f.now, 1000)
+        for unit in m.TIMERS + schedule.h.HOST_UNITS:
+            self.assertEqual(f.commands.count(('start', unit)), 1)
         self.assertEqual(result['status'], 'pass')
         self.assertTrue(result['calls_and_bot_paused'])
         self.assertFalse(result['production_cutover'])
         self.assertEqual(env.phase, 'completed')
         env.preflight.assert_called_once_with(prepared_required=True)
         self.assertEqual(f.harness.timers.states, fixture.original)
+
+    def test_budget_refused_before_preparation_or_first_stop(self):
+        fixture = PreparedWorld(all_active=True)
+        env = fixture.env
+        env.end = env.clock() + 1499
+        with self.assertRaisesRegex(m.Rejected, 'insufficient-rehearsal-budget'):
+            env.execute()
+        with self.assertRaisesRegex(m.Rejected, 'insufficient-rehearsal-budget'):
+            env._preparation_effect()
+        self.assertFalse(env.maintenance_attempted)
+        self.assertFalse(fixture.stops)
+        self.assertFalse(fixture.writes)
+
+    def test_elapsed_after_intent_blocks_group_dispatch(self):
+        fixture = PreparedWorld(all_active=True)
+        env = fixture.env
+        previous = fixture.bindings.eligibility
+        def delayed(*args):
+            if env.maintenance_attempted:
+                fixture.f.now = env.end - 1499
+            return previous(*args)
+        fixture.bindings.eligibility = delayed
+        with self.assertRaises(m.Rejected):
+            fixture.prepare()
+        self.assertTrue(env.maintenance_attempted)
+        self.assertFalse(fixture.stops)
+
+    def test_host_budget_only_before_first_stop_never_during_resume(self):
+        fixture = PreparedWorld(all_inactive=True)
+        runner = Mock()
+        guarded = schedule.FirstStop(runner, fixture.env._require_start_budget)
+        fixture.f.now = fixture.env.end - 1499
+        with self.assertRaises(m.Rejected):
+            guarded('stop', 'cron.service')
+        runner.assert_not_called()
+        guarded('start', 'cron.service')
+        runner.assert_called_once_with('start', 'cron.service')
 
     def host_only_environment(self):
         fixture = PreparedWorld(all_inactive=True)
@@ -183,6 +230,18 @@ class PreparedIntegrationTests(unittest.TestCase):
         self.assertFalse(result['manual_reconcile_required'])
         self.assertIn(('stop', 'cron.service'), fixture.f.commands)
         self.assertFalse(any(unit in m.TIMERS for verb, unit in fixture.f.commands))
+
+    def test_host_only_rechecks_budget_after_build(self):
+        fixture = self.host_only_environment()
+        env = fixture.env
+        def build():
+            fixture.f.now += 250
+            return fixture.f.exercise
+        env.build = build
+        with self.assertRaisesRegex(m.Rejected, 'insufficient-rehearsal-budget'):
+            env.execute()
+        self.assertFalse(env.maintenance_attempted)
+        self.assertEqual(fixture.f.commands, [])
 
     def test_ambiguous_host_stop_tracks_attempt_even_without_app_stops(self):
         fixture = self.host_only_environment()

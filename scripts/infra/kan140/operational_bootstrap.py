@@ -129,7 +129,7 @@ class BootstrapReadCheck:
                   'bootstrap-application-job-scope')
         now = clock()
         m.require(type(deadline) in (int, float) and math.isfinite(deadline)
-                  and now < deadline <= now + 900 and type(read_seconds) in (int, float)
+                  and now < deadline <= now + x.deadline_limit(manifest) and type(read_seconds) in (int, float)
                   and math.isfinite(read_seconds) and 0 < read_seconds <= 30, 'bootstrap-deadline')
         self.scope, self.manifest, self.sha = scope, copy.deepcopy(manifest), approved_sha256
         self.pins, self.host_pins, self.lock = scope.pins, scope.host_pins, lock

@@ -189,7 +189,8 @@ class BootstrapReadTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(m.Rejected):
                 self.f.build(**kwargs)
 
-        for kwargs in (dict(deadline=100), dict(deadline=1001), dict(deadline=float('nan')),
+        self.f.build(deadline=1880)
+        for kwargs in (dict(deadline=100), dict(deadline=1881), dict(deadline=float('nan')),
                        dict(deadline=True), dict(read_seconds=0), dict(read_seconds=31),
                        dict(read_seconds=float('inf'))):
             with self.subTest(kwargs=kwargs), self.assertRaises(m.Rejected):
