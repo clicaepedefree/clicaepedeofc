@@ -30,7 +30,7 @@ import operational_schedule as schedule
 class SyntheticWorld:
     """Mutable observations, never an unconditional authorization gate."""
 
-    def __init__(self):
+    def __init__(self, *, deadline=999):
         self.boot = 'explicit-synthetic-boot'
         self.apps = tuple(u[:-6] + '.service' for u in m.TIMERS)
         self.disabled = ('kan135-billing.service', 'kan135-billing.timer',
@@ -38,7 +38,7 @@ class SyntheticWorld:
         self.images, self.work, self.actor_reads = {}, {}, []
         self.source_reads, self.busy_reads, self.ticks = [], [], []
         self.launch, self.checkpoint_race, self.injected = None, False, False
-        self.f = f = SyntheticFixture(manifest_setup=self.manifest_setup)
+        self.f = f = SyntheticFixture(manifest_setup=self.manifest_setup, deadline=deadline)
         self.states = {u: dict(Id=u, LoadState='loaded', FragmentPath=self.fragment(u),
             DropInPaths='', NeedDaemonReload='no', ActiveState='inactive', SubState='dead',
             MainPID='0', ControlPID='0', Job='0', Result='success', ExecMainStatus='0')
@@ -51,7 +51,7 @@ class SyntheticWorld:
         f.original_rows = copy.deepcopy(f.rows)
         scheduling = self.scheduling = Scheduling(f.scope, f.fx.manifest,
             f.scope.pins.policy_sha256, f.lock, self, self.inventory,
-            supervision_check=f.supervision_check, clock=f.clock, deadline=999)
+            supervision_check=f.supervision_check, clock=f.clock, deadline=deadline)
         f.bootstrap = scheduling.bootstrap
         f.host.check = f.bootstrap.host_policy
         f.hj.check = f.rj.check = f.bootstrap.journal_policy
@@ -265,6 +265,7 @@ class SchedulingIntegrationTests(unittest.TestCase):
         env.scheduling, env.readers = world.scheduling, world
         env.clock, env.end = f.clock, 999
         env.exercise = env.exclusion = None
+        env.maintenance_attempted = False
         env.complete = Mock()
         env.boundary = Mock(return_value=True)
         env.static_panel = Mock(return_value=True)
@@ -278,6 +279,7 @@ class SchedulingIntegrationTests(unittest.TestCase):
                              lambda store, check: setattr(store, 'fence', check)):
             exercise = env.build()
         self.assertIs(type(exercise), e.MaintenanceExercise)
+        self.assertIsInstance(exercise.host.runner, schedule.FirstStop)
         self.assertIs(type(exercise.fence.timers), schedule.timers.SystemdTimers)
         self.assertIs(exercise.fence.timers.reader, production_read)
         self.assertIs(env.exclusion.timers, production_read.read)

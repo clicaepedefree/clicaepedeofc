@@ -51,6 +51,20 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(m.Rejected, 'readers-scope'):
             r.Readers({}, deadline=100, clock=lambda: 100)
 
+    def test_long_deadline_requires_exclusive_no_cut_fixture(self):
+        scope = dict(exercise_scope=r.x.EXERCISE_SCOPE, panel_source_kind='fixture',
+                     exclusive_window=True)
+        reader = r.Readers(scope, deadline=1880, clock=lambda: 100)
+        self.assertEqual(reader.end, 1880)
+        for change in (dict(exercise_scope='cutover'), dict(panel_source_kind='production'),
+                       dict(exclusive_window=False), dict(exclusive_window=1)):
+            with self.assertRaisesRegex(m.Rejected, 'readers-scope'):
+                r.Readers({**scope, **change}, deadline=1001, clock=lambda: 100)
+        with self.assertRaisesRegex(m.Rejected, 'readers-scope'):
+            r.Readers(scope, deadline=1881, clock=lambda: 100)
+        with patch.object(self.reader, 'boundary'), self.assertRaisesRegex(m.Rejected, 'supervisor-duration'):
+            self.reader.supervisor(1800)
+
     def test_worker_unit_scope_fixed(self):
         with patch.object(self.reader, 'boundary', return_value=True):
             with self.assertRaisesRegex(m.Rejected, 'worker-scope'):

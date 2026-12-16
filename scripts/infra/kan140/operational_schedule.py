@@ -1,7 +1,7 @@
 """Concrete root composition for the maintenance-only scheduling exercise.
 
 Caller authenticates PanelClient and supplies an independently reviewed manifest,
-fresh human exclusive window and OUTER GNU timeout 900s. Construction only reads;
+fresh human exclusive window and OUTER GNU timeout 1800s. Construction only reads;
 build() briefly locks and creates a private journal directory, never stops jobs.
 run() is explicit and single-use. No migration/data/domain/WhatsApp-write path.
 """
@@ -27,6 +27,32 @@ from operational_readers import Readers
 from operational_restore import Classifier
 import panel_client as panel
 import panel_preparation as prep
+
+
+# Admission only: do not shorten the shared deadline once a STOP is attempted.
+PROTECTED_SECONDS = 900
+RESTORE_RESERVE = 600
+
+
+class FirstStop:
+    """Recheck after the last journal/eligibility reads, at dispatch itself."""
+    def __init__(self, runner, check):
+        self.runner, self.check = runner, check
+        self.pending = True
+
+    def _admit(self):
+        if self.pending:
+            self.check()
+            self.pending = False
+
+    def stop_group(self, units):
+        self._admit()
+        return self.runner.stop_group(units)
+
+    def __call__(self, verb, unit):
+        if verb == 'stop':
+            self._admit()
+        return self.runner(verb, unit)
 
 
 class Scheduling:
@@ -98,7 +124,7 @@ class Environment:
         host_pins = h.HostPins(approved_sha256,tuple(map(tuple,manifest['host_unit_pins'])),
                               tuple(map(tuple,manifest['host_source_pins'])))
         self.scope = e.ExerciseScope(manifest['owner'],pins,host_pins)
-        self.docker = managed.Docker(runtime.ROOT,seconds=min(900,max(1,deadline-clock())))
+        self.docker = managed.Docker(runtime.ROOT, seconds=deadline-clock())
         self.proxy_files = proxy.ProxyFiles(self.boundary)
         proxy_runtime = type('ReadOnlyProxyRuntime',(),{})()
         proxy_runtime.trusted_bytes = self.proxy_files.trusted_bytes
@@ -133,14 +159,20 @@ class Environment:
             scope=self.scope, owner=self.scope.owner, pins=self.scope.pins, boot_id=bindings.boot_id,
             host_capture=bindings.host_capture, capture_timer=bindings.capture,
             strict_read=bindings.strict_read, journal_read=journal.read, journal_write=journal.write,
-            runner=timers.FixedSystemctlRunner(), eligibility=bindings.eligibility, group_stop=True,
+            runner=FirstStop(timers.FixedSystemctlRunner(), self._require_start_budget),
+            eligibility=bindings.eligibility, group_stop=True,
             lock=self.lock, before_effect=self._preparation_effect,
             deadline=self.end, clock=self.clock, sleep=time.sleep)
         self.prepared = self.preparation.run()
         self.scheduling.check.preparation_check = self.preparation_boundary
         return self.prepared
 
+    def _require_start_budget(self):
+        m.require(self.end - self.clock() >= PROTECTED_SECONDS + RESTORE_RESERVE,
+                  'insufficient-rehearsal-budget')
+
     def _preparation_effect(self):
+        self._require_start_budget()
         self.maintenance_attempted = True
 
     def preparation_boundary(self, scope, host, release):
@@ -179,7 +211,7 @@ class Environment:
                       'environment-preparation-required')
 
     def boundary(self):
-        return self.readers.supervisor(900)
+        return self.readers.supervisor(x.REHEARSAL_SECONDS)
 
     def evidence_bytes(self, path):
         path = Path(path)
@@ -321,8 +353,11 @@ class Environment:
             release_journal = h.JsonJournal(self.backup,self.runtime,h.RELEASE_JOURNAL,
                                              policy_check=boot.journal_policy,lock=self.lock)
             self.complete.evidence_reader = lambda:self.runtime.json_object(self.evidence_bytes(h.HOST_JOURNAL))
+            host_runner = h.FixedHostRunner()
+            if not self.maintenance_attempted:
+                host_runner = FirstStop(host_runner, self._require_start_budget)
             host = h.HostScheduling(journal,boot.host_policy,approved_pins=self.scope.host_pins,
-                inventory=self.scheduling.inventory,runner=h.FixedHostRunner(),lock=self.lock,
+                inventory=self.scheduling.inventory,runner=host_runner,lock=self.lock,
                 process_contract=self.scheduling.actor_contract,completion_check=self.complete,clock=self.clock)
             self.scheduling.bind_host(host)
             evo = h.EvolutionGuardStore(boot.evo_policy)
@@ -359,6 +394,7 @@ class Environment:
     def execute(self):
         """One complete PREP/maintenance/restore transaction, never data cutover."""
         self.phase = 'preparation'
+        self._require_start_budget()
         self.prepare()
         self.phase = 'strict-preflight'
         self.preflight(prepared_required=True)
@@ -366,6 +402,8 @@ class Environment:
         exercise = self.build()
         self.phase = 'exercise'
         # PREP may have had no STOPs. Host/guard effects still require tracking.
+        if not self.maintenance_attempted:
+            self._require_start_budget()
         self.maintenance_attempted = True
         proof = exercise.run()
         self.phase = 'final-verification'

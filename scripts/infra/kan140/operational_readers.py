@@ -67,7 +67,7 @@ class Readers:
     PREPARATION_PROTOCOL = 2
     def __init__(self, manifest, *, deadline, clock=time.monotonic):
         m.require(type(manifest) is dict and type(deadline) in (int, float)
-                  and clock() < deadline <= clock() + 900, 'readers-scope')
+                  and clock() < deadline <= clock() + x.deadline_limit(manifest), 'readers-scope')
         self.manifest = json.loads(m.encode(manifest))
         self.end, self.clock = deadline, clock
 
@@ -351,7 +351,9 @@ class Readers:
 
     def supervisor(self, seconds):
         self.boundary()
-        m.require(type(seconds) is int and seconds in (90, 900), 'supervisor-duration')
+        m.require(type(seconds) is int and (seconds in (90, 900) or
+                  (seconds == x.REHEARSAL_SECONDS and x.deadline_limit(self.manifest) == x.REHEARSAL_DEADLINE)),
+                  'supervisor-duration')
         pid = os.getppid()
         root = Path('/proc') / str(pid)
         before = read_bounded(root/'stat', 65536).rsplit(b')', 1)[1].split()[19]

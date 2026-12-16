@@ -3,7 +3,7 @@
 No discovery grants authority. Approved completeness/human window are operator
 contracts, NOT observations. Readers below are trusted, fresh, bounded adapters;
 dataclasses do not authenticate an adapter. Host/root/OS daemon compromise is
-outside this scoped contract. Caller enforces the 900s deadline with OUTER process
+outside this scoped contract. Caller enforces the deadline with OUTER process
 supervision: checking a clock cannot interrupt a blocked filesystem or callback.
 No mutations, recovery, RequiredGates, native/public proof or implicit arming.
 
@@ -59,6 +59,16 @@ class HelperIdentity:
 
 TRUSTED_LISTENER = 'TRUSTED_EXISTING_OS_SHUTDOWN_LISTENER'
 EXERCISE_SCOPE = 'MAINTENANCE_EXERCISE_NO_DATA_CUT'
+REHEARSAL_SECONDS = 1800
+REHEARSAL_DEADLINE = REHEARSAL_SECONDS - 20
+
+
+def deadline_limit(manifest):
+    if (manifest.get('exercise_scope') == EXERCISE_SCOPE
+            and manifest.get('panel_source_kind') == 'fixture'
+            and manifest.get('exclusive_window') is True):
+        return REHEARSAL_DEADLINE
+    return 900
 ACTOR_ASSUMPTION = 'TRUST_EXISTING_OS_LISTENER_EXCLUDING_ROOT_OS_DAEMON_COMPROMISE'
 
 
@@ -199,7 +209,7 @@ class Exclusion:
                       and set(h.HOST_UNITS + h.HOST_JOBS) <= set(units),
                       'exclusion-idle-scope-required')
         self.idle_boundary = idle_boundary_reader
-        m.require(type(deadline) in (int, float) and clock() < deadline <= clock() + 900,
+        m.require(type(deadline) in (int, float) and clock() < deadline <= clock() + deadline_limit(manifest),
                   'exclusion-deadline-required')
         m.require(type(proxy) is p.ExternalCheck and type(proxy.loaded_config) is p.DockerLoadedConfig
                   and proxy.api is api, 'exclusion-proxy-binding')

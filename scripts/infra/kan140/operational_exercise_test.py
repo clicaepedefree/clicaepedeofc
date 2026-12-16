@@ -105,7 +105,7 @@ class SyntheticEvo:
 
 
 class SyntheticFixture:
-    def __init__(self, manifest_setup=None):
+    def __init__(self, manifest_setup=None, *, deadline=999):
         self.events, self.commands, self.fail = [], [], None
         self.now, self.pending, self.loaded_value = 100.0, 0, None
         self.bootstrap_result, self.complete_result = True, None
@@ -119,13 +119,13 @@ class SyntheticFixture:
         self.fx.manifest['panel_source_kind'] = 'fixture'
         if manifest_setup is not None:
             manifest_setup(self.fx)
-        self.fx.build()
+        self.fx.build(deadline=deadline)
         self.scope = e.ExerciseScope(self.fx.owner, self.fx.pins, self.fx.host_pins)
         self.lock_state = SyntheticLock(self)
         self.lock = object.__new__(h.SharedLock)
         self.lock.held, self.lock.acquire = self.lock_state.held, self.lock_state.acquire
         self.bootstrap = e.Bootstrap(self.scope, self.lock, self.bootstrap_check,
-            self.supervision_check, deadline=999, clock=self.clock)
+            self.supervision_check, deadline=deadline, clock=self.clock)
         self.host_journal = SyntheticJournal(self, h.HOST_JOURNAL)
         self.release_journal = SyntheticJournal(self, h.RELEASE_JOURNAL)
         self.hj, self.rj = self.host_journal.adapter(), self.release_journal.adapter()
@@ -160,7 +160,7 @@ class SyntheticFixture:
             approved_pins=self.scope.host_pins, inventory=self.fx.inventory,
             runner=self.host_runner, lock=self.lock, process_contract=self.synthetic_processes,
             completion_check=self.host_completion, clock=self.clock, sleep=self.sleep)
-        self.exclusion = self.fx.build(lock=self.lock, guard_store=self.admin_store,
+        self.exclusion = self.fx.build(lock=self.lock, guard_store=self.admin_store, deadline=deadline,
             evo_store=self.evo, release_journal=self.rj,
             timer_reader=self.harness.timers.snapshot, completion_check=self.completion_check,
             independent_flock=self.synthetic_flock)
