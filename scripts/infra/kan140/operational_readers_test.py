@@ -74,6 +74,34 @@ class ReaderTests(unittest.TestCase):
                 with self.assertRaises(m.Rejected):
                     self.reader._show('apt-daily.service', 'Job')
 
+    def test_unit_jobs_one_fresh_query_per_frame(self):
+        units = ['apt-daily.service', 'cron.service']
+        self.reader.manifest['idle_boundary']['job_units'] = units
+        with patch.object(r.subprocess, 'check_output', side_effect=[
+                b'Id=apt-daily.service\nJob=\n\nId=cron.service\nJob=123\n',
+                b'Id=apt-daily.service\nJob=0\n\nId=cron.service\nJob=\n']) as command:
+            self.assertEqual(self.reader._unit_jobs(), ((units[0], ''), (units[1], '123')))
+            self.assertEqual(self.reader._unit_jobs(), ((units[0], '0'), (units[1], '')))
+            self.assertEqual(command.call_count, 2)
+            self.assertEqual(command.call_args.args[0][4:], ['show', *units, '--property=Id,Job'])
+            self.assertEqual(command.call_args.kwargs['timeout'], 5)
+
+    def test_unit_jobs_rejects_incomplete_foreign_or_ambiguous_results(self):
+        first = b'Id=apt-daily.service\nJob=\n'
+        second = b'Id=cron.service\nJob=123\n'
+        self.reader.manifest['idle_boundary']['job_units'] = ['apt-daily.service', 'cron.service']
+        for raw in (first, second+b'\n'+first, first+b'\n'+first, first+b'\nId=other.service\nJob=',
+                    first+b'\nId=cron.service\nJob=x', first+b'\n'+second+b'Job=1\n', b'x'*65537):
+            with patch.object(r.subprocess, 'check_output', return_value=raw), self.assertRaises(m.Rejected):
+                self.reader._unit_jobs()
+
+    def test_unit_jobs_rejects_option_patterns_and_duplicates_before_spawn(self):
+        for units in ([], ['--help.service'], ['*.timer'], ['cron.service']*2):
+            self.reader.manifest['idle_boundary']['job_units'] = units
+            with patch.object(r.subprocess, 'check_output') as command, self.assertRaises(m.Rejected):
+                self.reader._unit_jobs()
+            command.assert_not_called()
+
     def test_manifest_is_copied(self):
         self.manifest['worker_units'].append('foreign.service')
         self.assertNotIn('foreign.service', self.reader.manifest['worker_units'])

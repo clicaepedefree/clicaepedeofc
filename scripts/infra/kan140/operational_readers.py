@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import time
@@ -267,6 +268,27 @@ class Readers:
         self.boundary()
         return result
 
+    def _unit_jobs(self):
+        # One fresh systemctl invocation per frame. Bind each block to its
+        # explicit Id; never infer identity from output position alone.
+        units = tuple(self.manifest['idle_boundary']['job_units'])
+        m.require(0 < len(units) <= 32 and all(type(u) is str and
+                  re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*\.(service|timer|target)', u)
+                  for u in units) and len(set(units)) == len(units), 'job-unit-scope')
+        raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
+            '--no-ask-password', 'show', *units, '--property=Id,Job'],
+            timeout=5, stderr=subprocess.DEVNULL)
+        m.require(len(raw) <= 65536, 'job-unit-size')
+        blocks = raw.decode('ascii').removesuffix('\n').split('\n\n')
+        m.require(len(blocks) == len(units), 'job-unit-count')
+        jobs = []
+        for unit, block in zip(units, blocks):
+            lines = block.split('\n')
+            m.require(len(lines) == 2 and lines[0] == 'Id=' + unit and
+                      re.fullmatch(r'Job=[0-9]*', lines[1]), 'job-unit-shape')
+            jobs.append((unit, lines[1][4:]))
+        return tuple(jobs)
+
     def idle(self):
         self.boundary()
         boot = read_bounded('/proc/sys/kernel/random/boot_id', 128).decode().strip()
@@ -294,8 +316,7 @@ class Readers:
             holders = tuple(sorted({row['pid'] for row in locks if row['identity'] == identity}))
             m.require(signature(info) == signature(path.lstat()), 'apt-lock-drift')
             apt.append((name, holders))
-        jobs = tuple((unit, self._show(unit, 'Job')['Job'])
-                     for unit in self.manifest['idle_boundary']['job_units'])
+        jobs = self._unit_jobs()
         raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
             '--no-ask-password', 'list-jobs', '--no-legend', '--plain'], timeout=5,
             stderr=subprocess.DEVNULL)
