@@ -1,4 +1,5 @@
 """Offline adapter tests; subprocess observations below are explicit doubles."""
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -21,6 +22,21 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual([row['blocked'] for row in rows], [False, True])
         self.assertEqual(rows[0]['identity'], '8:1:1088876')
         self.assertEqual(rows[1]['pid'], 43)
+
+    def test_calendar_uses_absolute_microseconds_and_requires_complete_inventory(self):
+        cutoff = (100 + r.x.REHEARSAL_SECONDS) * 1_000_000
+        rows = [dict(unit=name+'.timer', activates=name+'.service', next=cutoff+1)
+                for name in ('motd-news','fwupd-refresh','sysstat-summary','logrotate')]
+        with patch.object(self.reader, 'boundary'), patch.object(r.time, 'time_ns', return_value=100_000_000_000), \
+                patch.object(r.subprocess, 'check_output') as read:
+            read.return_value = json.dumps(rows).encode()
+            self.assertTrue(self.reader.check_calendar())
+            self.assertIn('list-timers', read.call_args.args[0])
+            for sample in (rows[:-1], rows[1:]+rows[1:2], [dict(rows[0], next=True)]+rows[1:],
+                           [dict(rows[0], next=cutoff)]+rows[1:]):
+                read.return_value = json.dumps(sample).encode()
+                with self.assertRaises(m.Rejected):
+                    self.reader.check_calendar()
 
     def test_empty_locks_is_not_parse_failure(self):
         self.assertEqual(r.lock_rows(b''), ())

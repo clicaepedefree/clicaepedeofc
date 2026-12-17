@@ -380,7 +380,14 @@ class BootstrapReadCheck:
             self._process(proc)
         m.require(len({p.pid for p in processes}) == len(processes), 'bootstrap-process-reused')
         frame = self._idle()
-        activities, busy_units = self._activities(context, processes, rows, frame, held)
+        job_entered = False
+        try:
+            activities, busy_units = self._activities(context, processes, rows, frame, held)
+        except AppJobEntered:
+            # An incomplete classification authorizes no activity. Check
+            # this inventory before a fresh sample can mask a host fault.
+            activities, busy_units = (), ()
+            job_entered = True
         self._updates(frame, activities)
         self._queues(frame, activities, busy_units)
         helpers = []
@@ -416,15 +423,23 @@ class BootstrapReadCheck:
                 m.require(row.get('MainPID') == '0', 'bootstrap-inactive-mainpid')
         for proc in helpers:
             identities.append((proc, self._helper(proc, rows)))
-        m.require(self._read(self.bindings.process_contract, processes, copy.deepcopy(rows), self.host_pins)
-                  is True, 'bootstrap-process-contract')
-        # A fresh boundary/helper re-read catches reuse or a new shutdown queue.
-        later = self._idle()
-        self._updates(later, activities)
-        self._queues(later, activities, busy_units)
+        if not job_entered:
+            try:
+                m.require(self._read(self.bindings.process_contract, processes, copy.deepcopy(rows), self.host_pins)
+                          is True, 'bootstrap-process-contract')
+            except AppJobEntered:
+                job_entered = True
+        # A new job needs a fresh inventory before checking the next queue.
+        # Always recheck the original helper identities, even on resample.
+        if not job_entered:
+            later = self._idle()
+            self._updates(later, activities)
+            self._queues(later, activities, busy_units)
         for proc, identity in identities:
             m.require(self._read(self.bindings.helper_identity, proc) == identity,
                       'bootstrap-helper-reused')
+        if job_entered:
+            raise AppJobEntered('restore-job-observation-drift')
 
     def __call__(self, scope: ExerciseScope, operation: str) -> bool:
         m.require(not self.failed and not self.running, 'bootstrap-manual-reconcile-required')

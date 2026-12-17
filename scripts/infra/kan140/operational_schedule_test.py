@@ -336,20 +336,58 @@ class SchedulingIntegrationTests(unittest.TestCase):
         return hits
 
     def test_job_entry_rechecks_without_command_replay(self):
+        from dataclasses import replace
         for first in (True, False):
             world = SyntheticWorld()
             hits = self.inject_job(world, first=first)
+            check = world.scheduling.check
+            reads = []
+            idle = check._idle
+
+            def observe(read, name):
+                if hits and not reads:
+                    reads.append(name)
+                return read()
+
+            check.bindings = replace(check.bindings, host_inventory=lambda: observe(world.inventory, 'inventory'))
+            check._idle = lambda: observe(idle, 'idle')
             self.completed(world)
             self.assertEqual(len(hits), 1)
+            self.assertEqual(reads, ['inventory'])
 
     def test_job_with_failed_state_or_unseen_pid_cannot_resample(self):
-        for overrides in (dict(MainPID='41'), dict(ControlPID='41'), dict(ActiveState='failed')):
+        for first in (True, False):
+            for overrides in (dict(MainPID='41'), dict(ControlPID='41'), dict(ActiveState='failed')):
+                with self.subTest(first=first, overrides=overrides):
+                    world = SyntheticWorld()
+                    hits = self.inject_job(world, first=first, overrides=overrides)
+                    with self.assertRaises(m.Rejected):
+                        world.run()
+                    self.assertEqual(len(hits), 1)
+                    self.assertEqual(world.cron_pids, [42, 0])
+
+    def test_first_read_job_cannot_hide_transient_host_failure(self):
+        from dataclasses import replace
+        for drift in (dict(Result='failed'), dict(MainPID='41'), dict(ActiveState='failed')):
             world = SyntheticWorld()
-            hits = self.inject_job(world, overrides=overrides)
-            with self.assertRaises(m.Rejected):
-                world.run()
-            self.assertEqual(len(hits), 1)
-            self.assertEqual(world.cron_pids, [42, 0])
+            hits = self.inject_job(world, first=True)
+            check = world.scheduling.check
+
+            def inventory():
+                sample = world.inventory()
+                if world.f.host.restoring and not world.f.lock.held() and not hits:
+                    sample['states']['apt-daily.service'].update(drift)
+                return sample
+
+            check.bindings = replace(check.bindings, host_inventory=inventory)
+            # Actor attribution does not validate systemd result fields.
+            world.actors = Mock(return_value=True)
+            with self.subTest(drift=drift):
+                with self.assertRaises(m.Rejected):
+                    world.run()
+                self.assertTrue(check.failed)
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(world.cron_pids, [42, 0])
 
     def test_unstable_or_foreign_queue_fails_before_host_start(self):
         for foreign in (False, True):
