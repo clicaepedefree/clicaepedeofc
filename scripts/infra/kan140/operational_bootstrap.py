@@ -59,6 +59,10 @@ class ReadBindings:
     supervision_check: Callable
 
 
+class AppJobEntered(m.Rejected):
+    """An approved service acquired a job after the idle sample."""
+
+
 @dataclass(frozen=True)
 class RestoreContext:
     proof: m.SuccessProof
@@ -439,7 +443,19 @@ class BootstrapReadCheck:
                 m.require(self._read(self.preparation_check, scope, host, release) is True,
                           'bootstrap-preparation-unproven')
             x.Exclusion._sources(self)
-            self._host_frame(host, context, held)
+            try:
+                self._host_frame(host, context, held)
+            except AppJobEntered:
+                # Discard the entire sample. Never replay a command, poll
+                # under backup.lock or reset the original read deadline.
+                m.require(not held and context is not None and host.restoring
+                          and release.value['stage'] == 'released'
+                          and self.lock.held() is False, 'bootstrap-resample-scope')
+                self._boundary(False)
+                m.require(self._instances() == (host, release)
+                          and self._context(host, release) == context, 'bootstrap-instance-drift')
+                x.Exclusion._sources(self)
+                self._host_frame(host, context, False)
             self._boundary(held)
             m.require(self._instances() == (host, release), 'bootstrap-instance-drift')
             self._time()

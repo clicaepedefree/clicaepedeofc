@@ -73,6 +73,10 @@ def unit_member(proc, unit):
     return False
 
 
+class JobEntered(m.Rejected):
+    """An idle APP unit acquired a job between two systemd reads."""
+
+
 class Classifier:
     PREPARATION_PROTOCOL = 2
     def __init__(self, manifest, *, source_reader, state_reader, image_reader,
@@ -170,6 +174,12 @@ class Classifier:
         for unit, timer in allowed_pairs:
             m.require(unit in self.manifest['idle_boundary']['job_units'], 'restore-job-observation-scope')
             state = self._state(unit)
+            if (not preparation and (unit, timer) in APP_ALLOWED
+                    and observed_jobs.get(unit) in ('', '0') and int(state['Job'] or '0') > 0
+                    and (state['ActiveState'], state['SubState']) == ('inactive', 'dead')
+                    and state['MainPID'] == state['ControlPID'] == '0'
+                    and not any(unit_member(proc, unit) for proc in processes)):
+                raise JobEntered('restore-job-observation-drift')
             m.require(observed_jobs.get(unit) == state['Job'], 'restore-job-observation-drift')
             members = tuple(proc for proc in processes if unit_member(proc,unit))
             active = state['ActiveState'],state['SubState']
