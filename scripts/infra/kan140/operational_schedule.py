@@ -24,7 +24,7 @@ import operational_exercise as e
 import operational_host as h
 import operational_proxy as proxy
 from operational_readers import Readers
-from operational_restore import Classifier
+from operational_restore import Classifier, JobEntered
 import panel_client as panel
 import panel_preparation as prep
 
@@ -70,7 +70,7 @@ class Scheduling:
                          for unit in h.HOST_UNITS)
         bindings = b.ReadBindings(readers.source,readers.directory,readers.binary,readers.flock,
             inventory,self.actor_contract,readers.helper,readers.idle,lambda:self.host,
-            self.release,self.classifier.classify,supervision_check)
+            self.release,self.classify,supervision_check)
         self.check = b.BootstrapReadCheck(scope,manifest,approved_sha256,lock=lock,bindings=bindings,
             original_states=original,boot_id=manifest['shutdown_helper']['identity']['boot_id'],
             deadline=deadline,clock=clock,read_seconds=20)
@@ -79,11 +79,36 @@ class Scheduling:
     def release(self):
         return None if self.exercise is None else self.exercise.release
 
+    def _job_entered(self, frame, processes, rows):
+        # Discard only an otherwise clean sample. A second observation must
+        # never erase evidence of a foreign actor, lock, queue or update.
+        self.check._updates(frame, ())
+        self.check._queues(frame, (), ())
+        m.require(self.readers.actors(processes, rows, self.scope.host_pins, admitted=()) is True,
+                  'restore-actor-contract')
+        raise b.AppJobEntered('restore-job-observation-drift') from None
+
+    def classify(self, context, processes, rows, frame):
+        try:
+            return self.classifier.classify(context, processes, rows, frame)
+        except JobEntered:
+            self._job_entered(frame, processes, rows)
+
     def actor_contract(self, processes, rows, pins):
         m.require(pins == self.scope.host_pins, 'schedule-actor-pins')
         context = self.check._context(self.host,self.release()) if self.host is not None else None
-        return self.classifier.process_contract(processes,rows,pins,context=context,
-            held=self.lock.held(),frame=self.readers.idle() if context is not None else None)
+        held = self.lock.held()
+        resample = context is not None and self.check.running and not held and self.host.restoring
+        frame = None
+        if context is not None:
+            frame = self.check._idle() if resample else self.readers.idle()
+        try:
+            return self.classifier.process_contract(processes,rows,pins,context=context,
+                held=held,frame=frame)
+        except JobEntered:
+            if not resample:
+                raise
+            self._job_entered(frame, processes, rows)
 
     def bind_host(self, host):
         m.require(self.host is None and type(host) is h.HostScheduling and host.lock is self.lock

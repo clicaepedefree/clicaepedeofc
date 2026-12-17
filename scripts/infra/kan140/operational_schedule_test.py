@@ -298,6 +298,71 @@ class SchedulingIntegrationTests(unittest.TestCase):
             world.f.exercise.run()
         self.assertEqual(before, (world.f.commands, world.f.events))
 
+    def inject_job(self, world, *, repeat=False, foreign=False, first=False, overrides=None):
+        scheduling = world.scheduling
+        classifier = scheduling.classifier
+        contract = classifier.classify if first else classifier.process_contract
+        hits = []
+        if foreign:
+            from dataclasses import replace
+            idle = scheduling.check._idle
+            samples = []
+
+            def foreign_idle():
+                frame = idle()
+                if world.f.host.restoring and scheduling.check.running and not world.f.lock.held():
+                    samples.append(frame)
+                    if len(samples) == 2:
+                        return replace(frame, systemd_jobs=(('42','foreign.service'),))
+                return frame
+            scheduling.check._idle = foreign_idle
+
+        def race(*args, **kwargs):
+            if (world.f.host.restoring and scheduling.check.running and not world.f.lock.held()
+                    and (repeat or not hits)):
+                hits.append(scheduling.check.until)
+                state = world.states[world.apps[0]]
+                original = state.copy()
+                state.update(Job='23', **(overrides or {}))
+                try:
+                    return contract(*args, **kwargs)
+                finally:
+                    state.update(original)
+            return contract(*args, **kwargs)
+        if first:
+            classifier.classify = race
+        else:
+            classifier.process_contract = race
+        return hits
+
+    def test_job_entry_rechecks_without_command_replay(self):
+        for first in (True, False):
+            world = SyntheticWorld()
+            hits = self.inject_job(world, first=first)
+            self.completed(world)
+            self.assertEqual(len(hits), 1)
+
+    def test_job_with_failed_state_or_unseen_pid_cannot_resample(self):
+        for overrides in (dict(MainPID='41'), dict(ControlPID='41'), dict(ActiveState='failed')):
+            world = SyntheticWorld()
+            hits = self.inject_job(world, overrides=overrides)
+            with self.assertRaises(m.Rejected):
+                world.run()
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(world.cron_pids, [42, 0])
+
+    def test_unstable_or_foreign_queue_fails_before_host_start(self):
+        for foreign in (False, True):
+            with self.subTest(foreign=foreign):
+                world = SyntheticWorld()
+                hits = self.inject_job(world, repeat=True, foreign=foreign)
+                with self.assertRaises(m.Rejected):
+                    world.run()
+                self.assertEqual(len(hits), 1 if foreign else 2)
+                self.assertEqual(len(set(hits)), 1)
+                self.assertTrue(world.scheduling.check.failed)
+                self.assertEqual(world.cron_pids, [42, 0])
+
     def test_pinned_application_root_drains_outside_lock(self):
         world = SyntheticWorld()
         world.launch = 'app'
