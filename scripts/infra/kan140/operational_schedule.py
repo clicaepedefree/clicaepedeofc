@@ -420,6 +420,8 @@ class Environment:
         """One complete PREP/maintenance/restore transaction, never data cutover."""
         self.phase = 'preparation'
         self._require_start_budget()
+        m.require(self.readers.check_calendar() is True, 'calendar-unproven')
+        self._require_start_budget()
         self.prepare()
         self.phase = 'strict-preflight'
         self.preflight(prepared_required=True)

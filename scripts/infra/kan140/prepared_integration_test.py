@@ -32,6 +32,7 @@ class PreparedWorld:
         env.scope, env.lock, env.manifest = f.scope, f.lock, f.fx.manifest
         env.runtime = SimpleNamespace(ROOT=Path('/etc/clicaepede/kan140'))
         env.scheduling, env.readers = w.scheduling, w
+        w.check_calendar = Mock(return_value=True)
         env.clock, env.end = f.clock, f.bootstrap.deadline
         env.exercise = env.prepared = env.preparation = env.preparation_runtime = None
         env.require_preparation, env.maintenance_attempted = True, False
@@ -171,6 +172,15 @@ class PreparedIntegrationTests(unittest.TestCase):
         self.assertEqual(env.phase, 'completed')
         env.preflight.assert_called_once_with(prepared_required=True)
         self.assertEqual(f.harness.timers.states, fixture.original)
+
+    def test_calendar_conflict_refused_before_journal_or_stop(self):
+        fixture = PreparedWorld(all_active=True)
+        fixture.env.readers.check_calendar.return_value = False
+        with self.assertRaisesRegex(m.Rejected, 'calendar-unproven'):
+            fixture.env.execute()
+        self.assertFalse(fixture.env.maintenance_attempted)
+        self.assertFalse(fixture.stops)
+        self.assertFalse(fixture.writes)
 
     def test_budget_refused_before_preparation_or_first_stop(self):
         fixture = PreparedWorld(all_active=True)

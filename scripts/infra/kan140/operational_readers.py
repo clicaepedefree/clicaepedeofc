@@ -289,6 +289,26 @@ class Readers:
             jobs.append((unit, lines[1][4:]))
         return tuple(jobs)
 
+    def check_calendar(self):
+        """Avoid known calendar collisions before PREP, never authorize a job."""
+        self.boundary()
+        timers = ('motd-news.timer', 'fwupd-refresh.timer', 'sysstat-summary.timer', 'logrotate.timer')
+        raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
+            '--no-ask-password', 'list-timers', '--output=json', *timers],
+            timeout=5, stderr=subprocess.DEVNULL)
+        m.require(len(raw) <= 16384, 'calendar-size')
+        rows = json.loads(raw)
+        m.require(type(rows) is list and len(rows) == len(timers)
+                  and all(type(row) is dict and row.get('unit') in timers
+                          and row.get('activates') == row['unit'][:-6]+'.service'
+                          and type(row.get('next')) is int for row in rows)
+                  and {row['unit'] for row in rows} == set(timers), 'calendar-invalid')
+        # systemd JSON timestamps are Unix microseconds, not monotonic.
+        cutoff = time.time_ns() // 1000 + x.REHEARSAL_SECONDS * 1_000_000
+        m.require(all(row['next'] > cutoff for row in rows), 'calendar-window-conflict')
+        self.boundary()
+        return True
+
     def idle(self):
         self.boundary()
         boot = read_bounded('/proc/sys/kernel/random/boot_id', 128).decode().strip()
@@ -326,6 +346,8 @@ class Readers:
             cells = row.split()
             m.require(len(cells) == 4 and cells[0].isdigit(), 'job-queue-shape')
             queue.append((cells[0], cells[1]))
+        m.require(not any(unit == 'motd-news.service' for _, unit in queue),
+                  'idle-motd-news-job')
         processes = h.read_processes()
         helpers = [proc for proc in processes if proc.pid == approved['pid']]
         m.require(len(helpers) == 1, 'idle-listener-missing')
