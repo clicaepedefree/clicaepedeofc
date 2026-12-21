@@ -1,5 +1,6 @@
 """Offline adapter tests; subprocess observations below are explicit doubles."""
 import json
+from dataclasses import replace
 import os
 from pathlib import Path
 import tempfile
@@ -22,6 +23,76 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual([row['blocked'] for row in rows], [False, True])
         self.assertEqual(rows[0]['identity'], '8:1:1088876')
         self.assertEqual(rows[1]['pid'], 43)
+
+    def test_only_a_finished_isolated_collection_can_trigger_one_full_resample(self):
+        idle = r.x.IdleBoundary('boot', 1, (('/lock',()),), (('apt.service',''),), (), (), None, ())
+        job = (('42','sysstat-collect.service'),)
+        first = replace(idle, systemd_jobs=job)
+        with patch.object(self.reader, '_idle_frame', return_value=first):
+            self.assertIs(self.reader.idle(), first)
+        self.reader.manifest.update(exercise_scope=r.x.EXERCISE_SCOPE, panel_source_kind='fixture',
+                                    exclusive_window=True)
+        with patch.object(self.reader, '_collection_finished') as proof, patch.object(self.reader, '_collection_job'):
+            for unsafe in (replace(first, queued_shutdown=(1,)), replace(first, scheduled_shutdown='yes'),
+                           replace(first, unclassified_updates=(1,)), replace(first, apt_locks=(('/lock',(1,)),)),
+                           replace(first, unit_jobs=(('apt.service','1'),)),
+                           replace(first, systemd_jobs=job+(('43','foreign.service'),))):
+                with patch.object(self.reader, '_idle_frame', return_value=unsafe):
+                    self.assertIs(self.reader.idle(), unsafe)
+            proof.assert_not_called()
+            with patch.object(self.reader, '_idle_frame', side_effect=[first,idle]):
+                self.assertIs(self.reader.idle(), idle)
+            proof.assert_called_once()
+            for bad in (first, replace(idle, boot_id='other'), replace(idle, scheduled_shutdown='yes'),
+                        replace(idle, systemd_jobs=(('44','foreign.service'),))):
+                with patch.object(self.reader, '_idle_frame', side_effect=[first,bad]), self.assertRaises(m.Rejected):
+                    self.reader.idle()
+
+    def test_collection_queue_only_accepts_running_start_and_keeps_other_entries(self):
+        raw = b'42 sysstat-collect.service start running\n'
+        self.assertEqual(self.reader._queue(raw + b'43 foreign.service stop waiting\n'),
+                         (('42','sysstat-collect.service'),('43','foreign.service')))
+        for bad in (raw.replace(b'42', b'0'), raw.replace(b'start',b'stop'),
+                    raw.replace(b'running',b'waiting'), raw + b'broken'):
+            with self.assertRaises(m.Rejected):
+                self.reader._queue(bad)
+
+    def test_collection_binds_same_job_invocation_boot_and_timer(self):
+        start = dict(JOB_ID='42', INVOCATION_ID='a'*32, _BOOT_ID='b'*32,
+                     MESSAGE_ID='7d4958e842da4a758f6c1cdc7b36dcc5',
+                     __MONOTONIC_TIMESTAMP='80', __REALTIME_TIMESTAMP='2000000')
+        done = dict(start, JOB_RESULT='done', MESSAGE_ID='39f53479d3a045ac8e11786248231fbf',
+                    __MONOTONIC_TIMESTAMP='95')
+        with patch.object(self.reader,'boundary'), patch.object(r.subprocess,'check_output') as read:
+            def check(row, last=1900000):
+                timer = dict(unit='sysstat-collect.timer', activates='sysstat-collect.service', last=last)
+                read.side_effect = [(json.dumps(start)+'\n'+json.dumps(row)).encode(), json.dumps([timer]).encode()]
+                self.reader._collection_job('42','b'*32,90)
+            check(done)
+            for field, value in [('JOB_ID','43'), ('INVOCATION_ID','c'*32), ('_BOOT_ID','d'*32),
+                                 ('JOB_RESULT','failed'), ('__MONOTONIC_TIMESTAMP','85')]:
+                with self.assertRaises(m.Rejected):
+                    check(dict(done, **{field:value}))
+            with self.assertRaises(m.Rejected):
+                check(done, last=1)
+
+    def test_collection_requires_recent_success_and_exact_unit(self):
+        row = dict(Id='sysstat-collect.service', Type='oneshot', LoadState='loaded',
+            ActiveState='inactive', SubState='dead', Result='success', Job='',
+            MainPID='0', ControlPID='0', ExecMainStatus='0', DropInPaths='',
+            NeedDaemonReload='no', TriggeredBy='sysstat-collect.timer',
+            FragmentPath='/usr/lib/systemd/system/sysstat-collect.service', ExecMainExitTimestampMonotonic='90')
+        with patch.object(self.reader,'boundary'), patch.object(r.time,'monotonic_ns',return_value=100000), \
+                patch.object(r.subprocess,'check_output') as read:
+            def encode(values):
+                return '\n'.join(k+'='+v for k,v in values.items()).encode()
+            read.return_value = encode(row)
+            self.reader._collection_finished(80)
+            for edit in (dict(Job='12'),dict(MainPID='1'),dict(Result='failed'),dict(DropInPaths='custom'),
+                         dict(ExecMainExitTimestampMonotonic='79'),dict(ExecMainExitTimestampMonotonic='101')):
+                read.return_value = encode(dict(row, **edit))
+                with self.assertRaises(m.Rejected):
+                    self.reader._collection_finished(80)
 
     def test_calendar_uses_absolute_microseconds_and_requires_complete_inventory(self):
         cutoff = (100 + r.x.REHEARSAL_SECONDS) * 1_000_000

@@ -285,6 +285,25 @@ monotonic de ate120s por checkpoint, nao apenas vinte polls curtos. Interrupcao
 ou resultado de start ambiguo exige reconciliacao manual; nao habilitar unidades
 nem retomar WhatsApp. O journal de manutencao e preservado.
 
+### KAN-162: janela e retomada do host no ensaio sem corte
+
+Antes de PREP, consultar os proximos disparos de motd-news, fwupd-refresh,
+sysstat-summary e logrotate. Se algum ocorrer nos proximos 1800s, aguardar
+fora da transacao, sem interromper o timer. Nao colocar sysstat-collect
+nessa lista: o ciclo observado e de 600s. Se a fila mostrar apenas o start
+em execucao dessa coleta, exigir unidade oneshot original, sem override,
+resultado de sucesso e fim dentro da observacao. Somente entao refazer a
+leitura completa uma vez e exigir fila vazia, mesmo boot, sem atualizadores,
+locks nem shutdown. Nao filtrar a fila, dormir sob lock ou repetir efeitos.
+
+No ensaio supervisionado o host usa ate 300s no total, limitado ao prazo
+monotonico original do operador. Cada checkpoint tem no maximo 120s;
+o start compartilha o prazo do respectivo intent. A janela nao se renova
+por polling. Sem prazo externo de ensaio permanece o limite total de 120s.
+O caminho nominal com tres unidades inclui 72 validacoes de politica e
+dez provas independentes. O teste com 3s por validacao e 2s por prova
+consome 236s simulados; nao e medicao de desempenho nem aceite na VPS.
+
 Inspecao real encontrou tambem cron de docker image prune e builder prune.
 Eles precisam integrar a politica de exclusao e a retomada documentada; os seis
 timers da biblioteca sozinhos nao abrangem todos os escritores do daemon.

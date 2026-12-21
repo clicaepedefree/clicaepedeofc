@@ -5,6 +5,7 @@ No actions run on import. No retries after unknown command outcomes.
 """
 from contextlib import contextmanager
 import copy
+import math
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -22,6 +23,9 @@ EVO_GUARD = '/etc/easypanel/traefik/config/kan140-evolution-maintenance.yaml'
 HOST_JOURNAL = Path('/etc/clicaepede/kan140/host-maintenance.json')
 RELEASE_JOURNAL = Path('/etc/clicaepede/kan140/maintenance-release.json')
 HOST_UNITS = ('cron.service', 'apt-daily.timer', 'apt-daily-upgrade.timer')
+CHECKPOINT_SECONDS = 120
+HOST_COMMAND_SECONDS = 5
+REHEARSAL_RESTORE_SECONDS = 300
 HOST_JOBS = ('apt-daily.service', 'apt-daily-upgrade.service',
              'unattended-upgrades.service')
 READS = ('/', '/instance/fetchInstances',
@@ -198,7 +202,7 @@ class FixedHostRunner:
                                  stderr=subprocess.PIPE, shell=False, cwd='/', close_fds=True,
                                  env={'PATH':'/usr/bin:/bin','LC_ALL':'C',
                                       'SYSTEMD_PAGER':'cat','SYSTEMD_COLORS':'0'})
-            deadline,total,output = time.monotonic()+5,0,bytearray()
+            deadline,total,output = time.monotonic()+HOST_COMMAND_SECONDS,0,bytearray()
             with selectors.DefaultSelector() as selector:
                 for stream in (p.stdout,p.stderr):
                     os.set_blocking(stream.fileno(),False)
@@ -365,7 +369,11 @@ class HostScheduling:
     """
     def __init__(self, journal, policy_check, *, approved_pins, inventory, runner,
                  lock, process_contract, completion_check, clock=time.monotonic,
-                 sleep=time.sleep):
+                 sleep=time.sleep, rehearsal_deadline=None):
+        m.require(rehearsal_deadline is None or
+                  (type(rehearsal_deadline) in (int, float) and math.isfinite(rehearsal_deadline)
+                   and rehearsal_deadline > clock()), 'host-rehearsal-deadline')
+        self.rehearsal_deadline = rehearsal_deadline
         m.require(type(approved_pins) is HostPins and m.hex_pin(approved_pins.policy_sha256)
                   and type(approved_pins.units) is tuple
                   and all(type(p) is tuple and len(p) == 2 and m.hex_pin(p[1])
@@ -541,11 +549,19 @@ class HostScheduling:
             self.ready = False
             self._held(False)
             self.restoring = True
-            # One real 120s monotonic deadline, not an attempt-count budget.
-            deadline = self.clock() + 120
+            # Only the supervised no-cut exercise supplies an outer deadline.
+            # Never renew it on progress, polling or journal writes.
+            now = self.clock()
+            end = (now + CHECKPOINT_SECONDS if self.rehearsal_deadline is None else
+                   min(self.rehearsal_deadline, now + REHEARSAL_RESTORE_SECONDS))
+
+            def checkpoint_end():
+                return min(end, self.clock() + CHECKPOINT_SECONDS)
+
             for unit in HOST_UNITS:
                 if self.value['before'][unit]['ActiveState'] != 'active':
                     continue
+                deadline = checkpoint_end()
                 self._checkpoint(deadline, 'start-intent', start_intent=unit)
                 self._held(False)
                 m.require(self._state(self._observe()) == self.expected, 'host-state-drift')
@@ -553,10 +569,10 @@ class HostScheduling:
                 self._gate()
                 m.require(self.complete(self.proof, self.pins) is True,
                           'host-independent-completion-required')
-                m.require(self.clock() < deadline, 'host-idle-timeout')
+                m.require(deadline - self.clock() > HOST_COMMAND_SECONDS, 'host-idle-timeout')
                 self.runner('start', unit)
                 self.expected[unit] = ('active','waiting' if unit.endswith('.timer') else 'running')
-                self._checkpoint(deadline, 'start-confirmed', start_intent=None,
+                self._checkpoint(checkpoint_end(), 'start-confirmed', start_intent=None,
                                  started=self.value['started']+[unit])
-            self._checkpoint(deadline, 'restored')
+            self._checkpoint(checkpoint_end(), 'restored')
         return self._attempt(operation)

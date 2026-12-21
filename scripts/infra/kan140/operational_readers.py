@@ -310,6 +310,97 @@ class Readers:
         return True
 
     def idle(self):
+        started_us = time.monotonic_ns() // 1000
+        first = self._idle_frame()
+        # sysstat runs every ten minutes. Never mask a queue entry: only
+        # re-observe once after proving a single collection has finished.
+        if (x.deadline_limit(self.manifest) != x.REHEARSAL_DEADLINE
+                or len(first.systemd_jobs) != 1 or first.systemd_jobs[0][1] != 'sysstat-collect.service'
+                or not self._otherwise_idle(first)):
+            return first
+        ended = self._collection_finished(started_us)
+        self._collection_job(first.systemd_jobs[0][0], first.boot_id, ended)
+        fresh = self._idle_frame()
+        m.require(fresh.boot_id == first.boot_id and fresh.systemd_jobs == ()
+                  and self._otherwise_idle(fresh), 'idle-collection-drift')
+        return fresh
+
+    @staticmethod
+    def _otherwise_idle(frame):
+        return (not frame.queued_shutdown and frame.scheduled_shutdown is None
+                and not frame.unclassified_updates
+                and all(not owners for _, owners in frame.apt_locks)
+                and all(job in ('', '0') for _, job in frame.unit_jobs))
+
+    def _collection_finished(self, started_us):
+        self.boundary()
+        expected = dict(Id='sysstat-collect.service', Type='oneshot', LoadState='loaded',
+            ActiveState='inactive', SubState='dead', Result='success', Job='',
+            MainPID='0', ControlPID='0', ExecMainStatus='0', DropInPaths='',
+            NeedDaemonReload='no', TriggeredBy='sysstat-collect.timer',
+            FragmentPath='/usr/lib/systemd/system/sysstat-collect.service')
+        fields = ','.join(expected) + ',ExecMainExitTimestampMonotonic'
+        raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
+            '--no-ask-password', 'show', 'sysstat-collect.service', '--property='+fields],
+            timeout=5, stderr=subprocess.DEVNULL)
+        m.require(len(raw) <= 4096, 'idle-collection-size')
+        rows = raw.decode('ascii').splitlines()
+        result = dict(row.split('=', 1) for row in rows)
+        ended = result.pop('ExecMainExitTimestampMonotonic', '')
+        m.require(len(rows) == len(expected)+1 and result == expected and ended.isdigit()
+                  and started_us <= int(ended) <= time.monotonic_ns()//1000,
+                  'idle-collection-unproven')
+        self.boundary()
+        return int(ended)
+
+    def _collection_job(self, job, boot, ended):
+        # Query the latest pair, not a filtered historical match: a different
+        # invocation between list-jobs and proof must invalidate the sample.
+        raw = subprocess.check_output(['/usr/bin/journalctl', '-b', '_PID=1',
+            'UNIT=sysstat-collect.service', 'JOB_TYPE=start', '-n', '2', '-o', 'json',
+            '--output-fields=JOB_ID,MESSAGE_ID,JOB_RESULT,INVOCATION_ID,_BOOT_ID',
+            '--no-pager'], timeout=5, stderr=subprocess.DEVNULL)
+        m.require(len(raw) <= 8192 and len(raw.splitlines()) == 2, 'idle-collection-journal')
+        start, done = (json.loads(line) for line in raw.splitlines())
+        invocation = start.get('INVOCATION_ID')
+        m.require(type(invocation) is str and re.fullmatch('[0-9a-f]{32}', invocation)
+                  and all(row.get('JOB_ID') == job and row.get('INVOCATION_ID') == invocation
+                          and row.get('_BOOT_ID') == boot.replace('-', '') for row in (start,done))
+                  and start.get('MESSAGE_ID') == '7d4958e842da4a758f6c1cdc7b36dcc5'
+                  and done.get('MESSAGE_ID') == '39f53479d3a045ac8e11786248231fbf'
+                  and done.get('JOB_RESULT') == 'done'
+                  and int(start['__MONOTONIC_TIMESTAMP']) <= ended <= int(done['__MONOTONIC_TIMESTAMP']),
+                  'idle-collection-job-mismatch')
+        self.boundary()
+        raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
+            '--no-ask-password', 'list-timers', '--output=json', 'sysstat-collect.timer'],
+            timeout=5, stderr=subprocess.DEVNULL)
+        m.require(len(raw) <= 4096, 'idle-collection-timer-size')
+        timers = json.loads(raw)
+        m.require(type(timers) is list and len(timers) == 1
+                  and timers[0].get('unit') == 'sysstat-collect.timer'
+                  and timers[0].get('activates') == 'sysstat-collect.service'
+                  and type(timers[0].get('last')) is int
+                  and 0 <= int(start['__REALTIME_TIMESTAMP']) - timers[0]['last'] <= 1_000_000,
+                  'idle-collection-trigger')
+        self.boundary()
+
+    @staticmethod
+    def _queue(raw):
+        m.require(len(raw) <= 65536, 'job-queue-size')
+        queue = []
+        for row in raw.decode('ascii').splitlines():
+            cells = row.split()
+            m.require(len(cells) == 4 and cells[0].isdigit(), 'job-queue-shape')
+            if cells[1] == 'sysstat-collect.service':
+                m.require(cells[2:] == ['start','running'] and int(cells[0]) > 0,
+                          'idle-collection-job')
+            queue.append((cells[0], cells[1]))
+        m.require(not any(unit == 'motd-news.service' for _, unit in queue),
+                  'idle-motd-news-job')
+        return tuple(queue)
+
+    def _idle_frame(self):
         self.boundary()
         boot = read_bounded('/proc/sys/kernel/random/boot_id', 128).decode().strip()
         approved = self.manifest['shutdown_helper']['identity']
@@ -340,14 +431,7 @@ class Readers:
         raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
             '--no-ask-password', 'list-jobs', '--no-legend', '--plain'], timeout=5,
             stderr=subprocess.DEVNULL)
-        m.require(len(raw) <= 65536, 'job-queue-size')
-        queue = []
-        for row in raw.decode('ascii').splitlines():
-            cells = row.split()
-            m.require(len(cells) == 4 and cells[0].isdigit(), 'job-queue-shape')
-            queue.append((cells[0], cells[1]))
-        m.require(not any(unit == 'motd-news.service' for _, unit in queue),
-                  'idle-motd-news-job')
+        queue = self._queue(raw)
         processes = h.read_processes()
         helpers = [proc for proc in processes if proc.pid == approved['pid']]
         m.require(len(helpers) == 1, 'idle-listener-missing')

@@ -89,11 +89,11 @@ class Fixture:
         self.sleeps.append(duration)
         self.now += duration
 
-    def make(self):
+    def make(self, **kwargs):
         return h.HostScheduling(self.journal,self.policy,approved_pins=self.pins,
                                 inventory=self.inventory,runner=self.run,lock=self.lock,
                                 process_contract=self.process_check,completion_check=self.complete,
-                                clock=lambda:self.now,sleep=self.sleep)
+                                clock=lambda:self.now,sleep=self.sleep,**kwargs)
 
     def commit(self):
         self.adapter.pause()
@@ -102,6 +102,58 @@ class Fixture:
 
 
 class SchedulingTests(unittest.TestCase):
+    def timed_restore(self, cost, end):
+        f = Fixture()
+        f.adapter = f.make(rehearsal_deadline=end)
+        f.commit()
+
+        def charge(seconds):
+            f.now += seconds
+            return True
+
+        # JsonJournal adds six policy checks per persisted checkpoint.
+        write = f.journal.write
+        def persist(expected, value):
+            charge(6 * cost)
+            write(expected, value)
+        f.journal.write = persist
+        f.policy.side_effect = lambda *_: charge(cost)
+        f.complete.side_effect = lambda *_: charge(2)
+        return f
+
+    def test_rehearsal_slow_validations_finish_without_replaying_starts(self):
+        for seconds in (1.5, 2, 3):
+            f = self.timed_restore(seconds, 1780)
+            f.adapter.restore()
+            self.assertEqual(f.now, 72 * seconds + 20)
+            self.assertEqual(f.journal.value['stage'], 'restored')
+            self.assertEqual(f.calls[3:], [('start', u) for u in h.HOST_UNITS])
+
+    def test_global_and_local_caps_survive_progress(self):
+        for seconds, end, cap in ((2, 120, 120), (5, 1780, 300), (2, None, 120)):
+            f = self.timed_restore(seconds, end)
+            with self.assertRaises(m.Rejected):
+                f.adapter.restore()
+            self.assertGreaterEqual(f.now, cap)
+            calls = f.calls.copy()
+            with self.assertRaises(m.Rejected):
+                f.adapter.restore()
+            self.assertEqual(f.calls, calls)
+            self.assertFalse(f.lock.held())
+
+    def test_rehearsal_busy_polling_still_stops_after_120_seconds(self):
+        f = self.timed_restore(0, 1780)
+        f.rows['apt-daily.service'].update(ActiveState='active', SubState='running')
+        with self.assertRaises(m.Rejected):
+            f.adapter.restore()
+        self.assertEqual(f.now, 120)
+        self.assertFalse(any(a == 'start' for a, _ in f.calls))
+
+    def test_rehearsal_deadline_must_be_finite_and_future(self):
+        for end in (True, -1, 0, float('inf'), float('nan')):
+            with self.assertRaises(m.Rejected):
+                Fixture().make(rehearsal_deadline=end)
+
     def test_committed_updater_process_finishes_outside_lock(self):
         f = Fixture()
         f.commit()
@@ -191,12 +243,12 @@ class SchedulingTests(unittest.TestCase):
                 f.rows['apt-daily.service'].update(ActiveState='active',SubState='running')
                 def sleep(duration):
                     f.sleep(duration)
-                    if finish and f.now >= 119:
+                    if finish and f.now >= 114:
                         f.rows['apt-daily.service'].update(ActiveState='inactive',SubState='dead')
                 f.adapter.sleep = sleep
                 if finish:
                     f.adapter.restore()
-                    self.assertGreaterEqual(f.now,119)
+                    self.assertGreaterEqual(f.now,114)
                     self.assertEqual(f.journal.value['stage'],'restored')
                 else:
                     with self.assertRaises(m.Rejected):
@@ -228,6 +280,13 @@ class SchedulingTests(unittest.TestCase):
         f.commit()
         f.adapter.restore()
         self.assertEqual(f.journal.value['stage'],'restored')
+
+    def test_no_start_without_room_for_the_command(self):
+        f = self.timed_restore(0, 9)
+        with self.assertRaises(m.Rejected):
+            f.adapter.restore()
+        self.assertEqual(f.now, 4)
+        self.assertFalse(any(a == 'start' for a, _ in f.calls))
 
     def test_no_start_after_slow_callback_exhausts_deadline(self):
         f = Fixture()
