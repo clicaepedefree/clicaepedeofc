@@ -280,6 +280,7 @@ class SchedulingIntegrationTests(unittest.TestCase):
             exercise = env.build()
         self.assertIs(type(exercise), e.MaintenanceExercise)
         self.assertIsInstance(exercise.host.runner, schedule.FirstStop)
+        self.assertEqual(exercise.host.rehearsal_deadline, env.end)
         self.assertIs(type(exercise.fence.timers), schedule.timers.SystemdTimers)
         self.assertIs(exercise.fence.timers.reader, production_read)
         self.assertIs(env.exclusion.timers, production_read.read)

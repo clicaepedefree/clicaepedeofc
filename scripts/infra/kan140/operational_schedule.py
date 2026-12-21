@@ -383,7 +383,8 @@ class Environment:
                 host_runner = FirstStop(host_runner, self._require_start_budget)
             host = h.HostScheduling(journal,boot.host_policy,approved_pins=self.scope.host_pins,
                 inventory=self.scheduling.inventory,runner=host_runner,lock=self.lock,
-                process_contract=self.scheduling.actor_contract,completion_check=self.complete,clock=self.clock)
+                process_contract=self.scheduling.actor_contract,completion_check=self.complete,clock=self.clock,
+                rehearsal_deadline=self.end)
             self.scheduling.bind_host(host)
             evo = h.EvolutionGuardStore(boot.evo_policy)
             store = maintenance_store.Files(boot.journal_policy)
