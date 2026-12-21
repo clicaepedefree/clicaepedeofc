@@ -299,6 +299,155 @@ class SchedulingIntegrationTests(unittest.TestCase):
             world.f.exercise.run()
         self.assertEqual(before, (world.f.commands, world.f.events))
 
+    def monitor_checkpoint(self, *, overlap=False, fault=None):
+        world = SyntheticWorld()
+        f, check = world.f, world.scheduling.check
+        f.original_timers = tuple(replace(s, active=True) for s in f.original_timers)
+        f.harness.timers.states = f.original_timers
+        samples = []
+        read = check.bindings.idle_boundary_reader
+        read_inventory = check.bindings.host_inventory
+        unit = 'kan135-retry.service' if fault == 'future' else 'kan133-monitor.service'
+
+        def refresh():
+            if len(samples) == 2:
+                if fault == 'replacement':
+                    world.state(unit)['Job'] = '43'
+                elif fault in ('vanished-root', 'vanished-job'):
+                    world.state(unit).update(ActiveState='inactive', SubState='dead',
+                                             MainPID='0', Job='0')
+                    world.work.pop(unit)
+                elif fault == 'running':
+                    argv, binary, _ = r.PROFILES[unit][0]
+                    pin = world.binaries[binary]
+                    world.images[900] = r.ProcessImage(
+                        900, '1900', 1, argv, pin.target, pin.sha256, 0, '0::/system.slice/' + unit)
+            return read_inventory()
+
+        inventory = Mock(side_effect=refresh)
+
+        def idle():
+            if not f.lock.held() or ('start', 'kan135-monitor.timer') not in f.commands:
+                return read()
+            if not samples and overlap:
+                world.state('kan135-monitor.service')['Job'] = '41'
+                world.work['kan135-monitor.service'] = 1
+            if not samples and fault in ('changed', 'running'):
+                world.state(unit)['Job'] = '42'
+                world.work[unit] = 1
+            # The previously confirmed timer dispatches between bootstrap reads.
+            if len(samples) == 1:
+                world.state(unit)['Job'] = '43' if fault == 'changed' else '42'
+                world.work[unit] = 1
+                if fault == 'vanished-root':
+                    world.state(unit).update(ActiveState='active', SubState='running', MainPID='900')
+                if fault == 'two-torn':
+                    world.state('kan135-monitor.service')['Job'] = '41'
+                    world.work['kan135-monitor.service'] = 1
+            if len(samples) == 3 and fault == 'repeat':
+                world.state('kan135-monitor.service')['Job'] = '44'
+            frame = read()
+            journal = f.release_journal.value
+            samples.append((tuple(journal['started']), journal['start_intent'],
+                            inventory.call_count, check.until))
+            if len(samples) == 2 and fault == 'running':
+                # Queue still shows 42, but the unit read now reports a new root.
+                world.state(unit).update(ActiveState='active', SubState='running',
+                                         MainPID='900', Job='0')
+            if len(samples) == 2 and fault == 'two-torn':
+                # Confirmed monitor is show-only; the intent monitor is list-only.
+                return replace(frame, systemd_jobs=(('41', 'kan135-monitor.service'),),
+                               unit_jobs=tuple((name, '0' if name == 'kan135-monitor.service' else job)
+                                               for name, job in frame.unit_jobs))
+            if len(samples) == 2 and fault == 'mismatch':
+                return replace(frame, systemd_jobs=(('43', unit),))
+            if (len(samples) == 2 and fault == 'show-only'
+                    or len(samples) in (2, 3) and fault == 'still-torn'):
+                return replace(frame, systemd_jobs=())
+            if len(samples) == 2 and fault == 'list-only':
+                return replace(frame, unit_jobs=tuple(
+                    (name, '0' if name == unit else job) for name, job in frame.unit_jobs))
+            return frame
+
+        check.bindings = replace(check.bindings, idle_boundary_reader=idle, host_inventory=inventory)
+        return world, samples
+
+    def assert_fresh_monitor_read(self, samples):
+        self.assertGreaterEqual(len(samples), 3)
+        self.assertEqual(samples[1][:2], (m.TIMERS[:4], 'kan135-monitor.timer'))
+        self.assertEqual(samples[2][:2], samples[1][:2])
+        self.assertGreater(samples[2][2], samples[1][2])
+        self.assertEqual(samples[2][3], samples[1][3])
+
+    def test_confirmed_monitor_enters_during_fifth_start_checkpoint(self):
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                world, samples = self.monitor_checkpoint(overlap=overlap)
+                self.completed(world)
+                self.assert_fresh_monitor_read(samples)
+                self.assertTrue(world.ticks)
+
+    def test_one_sided_monitor_job_requires_fresh_inventory_before_confirmation(self):
+        for fault in ('show-only', 'list-only', 'two-torn'):
+            with self.subTest(fault=fault):
+                world, samples = self.monitor_checkpoint(fault=fault)
+                self.completed(world)
+                self.assert_fresh_monitor_read(samples)
+
+    def test_queued_monitor_running_by_unit_read_requires_fresh_root_attribution(self):
+        world, samples = self.monitor_checkpoint(fault='running')
+        check = world.scheduling.check
+        check.completed_app = Mock(return_value=False)
+        self.completed(world)
+        self.assert_fresh_monitor_read(samples)
+        check.completed_app.assert_not_called()
+        self.assertTrue(any(held and proc.pid == 900 and proc.start == '1900'
+                            for held, _, admitted in world.actor_reads for proc in admitted))
+
+    def test_vanished_monitor_job_requires_completion_without_observed_pid(self):
+        self.assert_monitor_completion('vanished-job', None)
+
+    def test_vanished_monitor_root_requires_exact_completion_evidence(self):
+        self.assert_monitor_completion('vanished-root', 900)
+
+    def assert_monitor_completion(self, fault, pid):
+        for verified in (True, False):
+            with self.subTest(verified=verified):
+                world, samples = self.monitor_checkpoint(fault=fault)
+                check = world.scheduling.check
+                check.completed_app = Mock(return_value=verified)
+                with patch.object(schedule.b, 'time', wraps=time) as clock:
+                    clock.monotonic_ns.return_value = 874000123456
+                    if verified:
+                        self.completed(world)
+                    else:
+                        with self.assertRaises(m.Rejected):
+                            world.run()
+                        self.assertTrue(check.failed)
+                        journal = world.f.release_journal.value
+                        self.assertEqual(journal['started'], list(m.TIMERS[:4]))
+                        self.assertEqual(journal['start_intent'], 'kan135-monitor.timer')
+                self.assert_fresh_monitor_read(samples)
+                check.completed_app.assert_called_once_with(
+                    'kan133-monitor.service', '42', pid, world.boot, 874000123)
+
+    def test_late_monitor_queue_requires_authority_and_matching_job(self):
+        for fault in ('future', 'mismatch', 'repeat', 'changed', 'replacement',
+                      'vanished-root', 'vanished-job', 'still-torn'):
+            with self.subTest(fault=fault):
+                world, samples = self.monitor_checkpoint(fault=fault)
+                with self.assertRaises(m.Rejected):
+                    world.run()
+                if fault in ('replacement', 'vanished-root', 'vanished-job', 'still-torn'):
+                    self.assert_fresh_monitor_read(samples)
+                    self.assertEqual(samples[-1][2], samples[2][2])
+                else:
+                    self.assertEqual(len(samples), 4 if fault == 'repeat' else 2)
+                self.assertTrue(world.scheduling.check.failed)
+                self.assertEqual(world.f.release_journal.value['started'], list(m.TIMERS[:4]))
+                self.assertEqual(world.f.release_journal.value['start_intent'], 'kan135-monitor.timer')
+                self.assertEqual(world.f.commands.count(('start', 'kan135-monitor.timer')), 1)
+
     def inject_job(self, world, *, repeat=False, foreign=False, first=False, overrides=None):
         scheduling = world.scheduling
         classifier = scheduling.classifier

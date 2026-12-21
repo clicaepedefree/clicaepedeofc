@@ -304,6 +304,17 @@ O caminho nominal com tres unidades inclui 72 validacoes de politica e
 dez provas independentes. O teste com 3s por validacao e 2s por prova
 consome 236s simulados; nao e medicao de desempenho nem aceite na VPS.
 
+Na retomada dos timers do app, um monitor ja confirmado pode disparar
+durante a confirmacao de outro. Somente no registro de retomada sob lock,
+apos a liberacao das rotas, uma leitura inconsistente de um servico
+autorizado permite refazer o inventario uma vez. Preservar IDs dos jobs,
+owner, boot, escopo e prazo. Nao repetir START, escrita ou transacao.
+Se uma raiz observada terminar antes da nova leitura, exigir prova de
+conclusao do mesmo oneshot (PID, job, invocacao, timer e sucesso).
+Conflitos de identidade, atores estranhos, segunda leitura inconsistente
+ou falta de prova exigem reconciliacao. Um intent sem confirmacao nao
+indica que o comando falhou: conferir o estado real antes de recuperar.
+
 Inspecao real encontrou tambem cron de docker image prune e builder prune.
 Eles precisam integrar a politica de exclusao e a retomada documentada; os seis
 timers da biblioteca sozinhos nao abrangem todos os escritores do daemon.

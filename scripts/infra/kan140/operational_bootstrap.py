@@ -60,7 +60,30 @@ class ReadBindings:
 
 
 class AppJobEntered(m.Rejected):
-    """An approved service acquired a job after the idle sample."""
+    """A torn application observation after validating the sampled actors."""
+
+    def __init__(self, reason, *, pending=()):
+        super().__init__(reason)
+        self.pending = pending
+
+
+class ReleaseSample:
+    """Evidence shared only by the two observations of one locked journal gate."""
+    def __init__(self):
+        self.started_us = time.monotonic_ns() // 1000
+        self.jobs = {}
+        self.roots = {}
+        self.verified = {}
+        self.live = {}
+        self.torn = set()
+
+    def observe(self, unit, job):
+        if job in ('', '0'):
+            return
+        m.require(type(job) is str and job.isascii() and job.isdigit()
+                  and not job.startswith('0') and len(job) <= 10
+                  and self.jobs.setdefault(unit, job) == job
+                  and len(set(self.jobs.values())) == len(self.jobs), 'bootstrap-replaced-job')
 
 
 @dataclass(frozen=True)
@@ -83,7 +106,7 @@ class BootstrapReadCheck:
     def __init__(self, scope: ExerciseScope, manifest: dict, approved_sha256: str,
                  *, lock: h.SharedLock, bindings: ReadBindings, original_states: tuple,
                  boot_id: str, deadline: float, clock=time.monotonic, read_seconds=5,
-                 preparation_check=None):
+                 preparation_check=None, completed_app=None):
         m.require(type(scope) is ExerciseScope and scope.scope == x.EXERCISE_SCOPE
                   and type(manifest) is dict and m.hex_pin(approved_sha256)
                   and m.sha(m.encode(manifest)) == approved_sha256
@@ -142,6 +165,10 @@ class BootstrapReadCheck:
         self.thread = threading.current_thread()
         self.original = {u: (a, s) for u, a, s in original_states}
         self.failed = self.running = False
+        self.release_units = ()
+        self.sample = None
+        self.completed_app = completed_app
+        self.initial_jobs = None
         self.host = self.release = None
         self.until = deadline
         m.require(preparation_check is None or callable(preparation_check),
@@ -316,7 +343,7 @@ class BootstrapReadCheck:
                       'bootstrap-os-writer-under-lock')
         return result.processes, tuple(u for u, _ in result.unit_pairs)
 
-    def _queues(self, frame, processes, units):
+    def _queues(self, frame, processes, units, *, sample=None):
         scope = self.manifest['idle_boundary']
         pids = {p.pid for p in processes}
         m.require(type(frame.apt_locks) is tuple and len(frame.apt_locks) == len(scope['apt_lock_paths'])
@@ -330,13 +357,32 @@ class BootstrapReadCheck:
                           and type(row[1]) is str and (row[1] in ('', '0') or
                           unit in units and row[1].isascii() and row[1].isdigit())
                           for row, unit in zip(frame.unit_jobs, scope['job_units'])), 'bootstrap-queued-job')
-        jobs = dict(frame.unit_jobs)
+        jobs = {unit: job for unit, job in frame.unit_jobs if job not in ('', '0')}
         m.require(type(frame.systemd_jobs) is tuple and len(frame.systemd_jobs) <= len(units)
                   and all(type(row) is tuple and len(row) == 2 and row[1] in units
-                          and type(row[0]) is str and row[0] not in ('', '0')
-                          and row[0] == jobs.get(row[1]) for row in frame.systemd_jobs)
-                  and set(frame.systemd_jobs) == {(job, unit) for unit, job in jobs.items()
-                                                  if job not in ('', '0')}, 'bootstrap-systemd-queue')
+                          and type(row[0]) is str and row[0].isascii() and row[0].isdigit()
+                          and not row[0].startswith('0') for row in frame.systemd_jobs)
+                  and len({job for job, _ in frame.systemd_jobs}) == len(frame.systemd_jobs)
+                  and len({unit for _, unit in frame.systemd_jobs}) == len(frame.systemd_jobs),
+                  'bootstrap-systemd-queue')
+        listed = {unit: job for job, unit in frame.systemd_jobs}
+        if sample is None:
+            m.require(jobs == listed, 'bootstrap-systemd-queue')
+            return
+        for unit, job in (*jobs.items(), *listed.items()):
+            sample.observe(unit, job)
+        missing = jobs.keys() ^ listed.keys()
+        m.require(len(missing) <= 2, 'bootstrap-systemd-queue')
+        sample.torn = missing
+        return jobs | listed
+
+    def release_queue_changed(self, frame):
+        # Candidate evidence only. No queue entry here grants actor admission.
+        self._updates(frame, ())
+        jobs = self._queues(frame, (), self.release_units, sample=self.sample)
+        if self.initial_jobs is None:
+            self.initial_jobs = jobs
+        return bool(self.sample.torn) or jobs != self.initial_jobs
 
     def _helper(self, proc, rows):
         identity = self._read(self.bindings.helper_identity, proc)
@@ -362,7 +408,12 @@ class BootstrapReadCheck:
                       'bootstrap-helper-identity')
         return identity
 
-    def _host_frame(self, host, context, held):
+    def _host_frame(self, host, context, held, pending=()):
+        if self.sample is not None:
+            self.initial_jobs = None
+            self.sample.live.clear()
+            self.sample.verified.clear()
+            self.sample.torn.clear()
         evidence = self._read(self.bindings.host_inventory)
         m.require(type(evidence) is dict and evidence.get('units') == self.host_pins.units
                   and evidence.get('sources') == self.host_pins.sources, 'bootstrap-host-pin-drift')
@@ -380,16 +431,32 @@ class BootstrapReadCheck:
             self._process(proc)
         m.require(len({p.pid for p in processes}) == len(processes), 'bootstrap-process-reused')
         frame = self._idle()
+        if self.release_units:
+            self.release_queue_changed(frame)
         job_entered = False
+        drift = None
         try:
             activities, busy_units = self._activities(context, processes, rows, frame, held)
-        except AppJobEntered:
-            # An incomplete classification authorizes no activity. Check
-            # this inventory before a fresh sample can mask a host fault.
-            activities, busy_units = (), ()
+        except AppJobEntered as exc:
+            # Scheduling checked the actors. No activity is admitted here;
+            # finish validating the original host before discarding it.
+            activities, busy_units = (), self.release_units
+            drift = exc
             job_entered = True
+        for unit, pid in pending:
+            vanished = unit in self.sample.jobs and unit not in self.initial_jobs
+            if pid is not None and self.sample.live.get(unit) == pid:
+                continue
+            if pid is None and not vanished:
+                continue
+            m.require(vanished and unit not in busy_units and all(proc.pid != pid for proc in processes)
+                      and callable(self.completed_app)
+                      and self._read(self.completed_app, unit, self.sample.jobs[unit], pid,
+                                     self.boot_id, self.sample.started_us) is True,
+                      'bootstrap-unverified-new-root')
         self._updates(frame, activities)
-        self._queues(frame, activities, busy_units)
+        if not (self.sample and self.sample.torn and job_entered):
+            self._queues(frame, activities, busy_units)
         helpers = []
         for proc in processes:
             text = (' '.join(proc.argv) + ' ' + proc.exe).lower()
@@ -427,17 +494,23 @@ class BootstrapReadCheck:
             try:
                 m.require(self._read(self.bindings.process_contract, processes, copy.deepcopy(rows), self.host_pins)
                           is True, 'bootstrap-process-contract')
-            except AppJobEntered:
+            except AppJobEntered as exc:
+                drift = exc
                 job_entered = True
         # A new job needs a fresh inventory before checking the next queue.
         # Always recheck the original helper identities, even on resample.
         if not job_entered:
             later = self._idle()
-            self._updates(later, activities)
-            self._queues(later, activities, busy_units)
+            if self.release_units and self.release_queue_changed(later):
+                job_entered = True
+            else:
+                self._updates(later, activities)
+                self._queues(later, activities, busy_units)
         for proc, identity in identities:
             m.require(self._read(self.bindings.helper_identity, proc) == identity,
                       'bootstrap-helper-reused')
+        if drift is not None:
+            raise drift
         if job_entered:
             raise AppJobEntered('restore-job-observation-drift')
 
@@ -458,25 +531,45 @@ class BootstrapReadCheck:
                 m.require(self._read(self.preparation_check, scope, host, release) is True,
                           'bootstrap-preparation-unproven')
             x.Exclusion._sources(self)
+            if (held and operation == 'host-journal' and context is not None
+                    and not host.restoring and host.value['stage'] == 'owner-routes-committed'
+                    and release.value['stage'] in ('timer-start-intent', 'timer-start-confirmed')):
+                self.release_units = tuple(unit for unit, timer in context.allowed_pairs
+                                           if timer in m.TIMERS)
+                self.sample = ReleaseSample()
             try:
                 self._host_frame(host, context, held)
-            except AppJobEntered:
-                # Discard the entire sample. Never replay a command, poll
-                # under backup.lock or reset the original read deadline.
-                m.require(not held and context is not None and host.restoring
+            except AppJobEntered as drift:
+                # One full read, no sleep, command, journal replay or deadline reset.
+                m.require(bool(self.release_units) or (not held and context is not None and host.restoring
                           and release.value['stage'] == 'released'
-                          and self.lock.held() is False, 'bootstrap-resample-scope')
-                self._boundary(False)
+                          and self.lock.held() is False), 'bootstrap-resample-scope')
+                self._boundary(held)
                 m.require(self._instances() == (host, release)
                           and self._context(host, release) == context, 'bootstrap-instance-drift')
+                if self.preparation_check is not None:
+                    m.require(self._read(self.preparation_check, scope, host, release) is True,
+                              'bootstrap-preparation-unproven')
                 x.Exclusion._sources(self)
-                self._host_frame(host, context, False)
+                pending = dict(drift.pending)
+                if self.sample:
+                    for unit, pid in self.sample.live.items():
+                        m.require(pending.setdefault(unit, pid) == pid, 'bootstrap-root-replaced')
+                    # Even a queue-only observation needs positive exit evidence
+                    # if the job is absent from the replacement frame.
+                    for unit in self.sample.jobs:
+                        pending.setdefault(unit, None)
+                self._host_frame(host, context, held, pending.items())
             self._boundary(held)
-            m.require(self._instances() == (host, release), 'bootstrap-instance-drift')
+            m.require(self._instances() == (host, release)
+                      and self._context(host, release) == context, 'bootstrap-instance-drift')
             self._time()
             return True
         except BaseException:
             self.failed = True
             raise m.Rejected('bootstrap-read-rejected-manual-reconcile') from None
         finally:
+            self.release_units = ()
+            self.sample = None
+            self.initial_jobs = None
             self.running = False
