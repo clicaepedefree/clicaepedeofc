@@ -48,6 +48,18 @@ class ReaderTests(unittest.TestCase):
                 with patch.object(self.reader, '_idle_frame', side_effect=[first,bad]), self.assertRaises(m.Rejected):
                     self.reader.idle()
 
+    def test_app_queue_accepts_only_start_jobs_with_canonical_ids(self):
+        for unit in r.APP_UNITS:
+            for state in ('waiting', 'running'):
+                row = f'42 {unit} start {state}\n'.encode('ascii')
+                self.assertEqual(self.reader._queue(row), (('42', unit),))
+            for invalid in (b'stop running', b'restart waiting', b'start done'):
+                with self.assertRaises(m.Rejected):
+                    self.reader._queue(row.replace(b'start running', invalid))
+            for invalid in (b'0', b'042'):
+                with self.assertRaises(m.Rejected):
+                    self.reader._queue(row.replace(b'42 ', invalid + b' '))
+
     def test_collection_queue_only_accepts_running_start_and_keeps_other_entries(self):
         raw = b'42 sysstat-collect.service start running\n'
         self.assertEqual(self.reader._queue(raw + b'43 foreign.service stop waiting\n'),
@@ -56,6 +68,45 @@ class ReaderTests(unittest.TestCase):
                     raw.replace(b'running',b'waiting'), raw + b'broken'):
             with self.assertRaises(m.Rejected):
                 self.reader._queue(bad)
+
+    def test_app_oneshot_completion_requires_matching_execution_and_timer(self):
+        unit, timer = 'kan135-monitor.service', 'kan135-monitor.timer'
+        boot, invocation = '12345678-1234-1234-1234-123456789abc', 'b'*32
+        row = dict(Id=unit, Type='oneshot', LoadState='loaded', ActiveState='inactive',
+                   SubState='dead', Result='success', MainPID='0', ControlPID='0', ExecMainPID='900',
+                   Job='', ExecMainStatus='0', DropInPaths='', NeedDaemonReload='no', TriggeredBy=timer,
+                   FragmentPath='/etc/systemd/system/'+unit, InvocationID=invocation,
+                   ExecMainStartTimestampMonotonic='1000000', ExecMainExitTimestampMonotonic='1238713')
+        # The journal received START 1439 us after ExecMainStart on the QA host.
+        start = dict(JOB_ID='42', INVOCATION_ID=invocation, _BOOT_ID=boot.replace('-', ''),
+                     __MONOTONIC_TIMESTAMP='1001439', __REALTIME_TIMESTAMP='3001439',
+                     MESSAGE_ID='7d4958e842da4a758f6c1cdc7b36dcc5')
+        done = dict(start, __MONOTONIC_TIMESTAMP='1242247', JOB_RESULT='done',
+                    MESSAGE_ID='39f53479d3a045ac8e11786248231fbf')
+        trigger = dict(unit=timer, activates=unit, last=3000000)
+
+        def prove(state=row, end=done, source=trigger, second=row, sampled=1100000, pid=900):
+            responses = [(json.dumps(start)+'\n'+json.dumps(end)).encode(), json.dumps([source]).encode()]
+            with patch.object(self.reader, 'boundary'), patch.object(self.reader, '_show', side_effect=[state, second]), \
+                    patch.object(r.subprocess, 'check_output', side_effect=responses), \
+                    patch.object(r.time, 'monotonic_ns', return_value=1500000000):
+                return self.reader.completed_app(unit, '42', pid, boot, sampled)
+
+        self.assertIs(prove(), True)
+        self.assertIs(prove(pid=None), True)
+        for invalid in ('0', '1', '', '09', '-1'):
+            bad = dict(row, ExecMainPID=invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(m.Rejected):
+                prove(state=bad, second=bad, pid=None)
+        with self.assertRaises(m.Rejected):
+            prove(pid=None, end=dict(done, JOB_RESULT='canceled'))
+        for bad in (dict(state=dict(row, ExecMainPID='901')), dict(state=dict(row, Result='failed')),
+                    dict(end=dict(done, JOB_ID='43')), dict(end=dict(done, INVOCATION_ID='a'*32)),
+                    dict(end=dict(done, _BOOT_ID='d'*32)), dict(end=dict(done, JOB_RESULT='failed')),
+                    dict(source=dict(trigger, last=1)), dict(second=dict(row, Job='43')),
+                    dict(sampled=1300000)):
+            with self.subTest(case=bad), self.assertRaises(m.Rejected):
+                prove(**bad)
 
     def test_collection_binds_same_job_invocation_boot_and_timer(self):
         start = dict(JOB_ID='42', INVOCATION_ID='a'*32, _BOOT_ID='b'*32,

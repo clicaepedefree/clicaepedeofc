@@ -74,18 +74,25 @@ def unit_member(proc, unit):
 
 
 class JobEntered(m.Rejected):
-    """An idle APP unit acquired a job between two systemd reads."""
+    """A torn APP observation. Only independently verified peers are attributed."""
+
+    def __init__(self, admitted, pending, entered_only):
+        super().__init__('restore-job-observation-drift')
+        self.admitted = admitted
+        self.pending = pending
+        self.entered_only = entered_only
 
 
 class Classifier:
     PREPARATION_PROTOCOL = 2
     def __init__(self, manifest, *, source_reader, state_reader, image_reader,
-                 actor_contract, boundary):
+                 actor_contract, boundary, release_sample=lambda: None):
         m.require(type(manifest) is dict and all(callable(c) for c in
                   (source_reader,state_reader,image_reader,actor_contract,boundary)), 'restore-bindings')
         self.manifest = json.loads(m.encode(manifest))
         self.source, self.state, self.image = source_reader, state_reader, image_reader
         self.actors, self.boundary = actor_contract, boundary
+        self.release_sample = release_sample
 
     def _file(self, path):
         pin = self.manifest['files'].get(path)
@@ -171,22 +178,48 @@ class Classifier:
         m.require(type(frame.unit_jobs) is tuple and len(observed_jobs) == len(frame.unit_jobs)
                   and type(frame.systemd_jobs) is tuple, 'restore-job-frame')
         admitted, pairs = [], []
+        drift, entered_only, pending = False, True, []
         for unit, timer in allowed_pairs:
             m.require(unit in self.manifest['idle_boundary']['job_units'], 'restore-job-observation-scope')
             state = self._state(unit)
-            if (not preparation and (unit, timer) in APP_ALLOWED
-                    and observed_jobs.get(unit) in ('', '0') and int(state['Job'] or '0') > 0
-                    and (state['ActiveState'], state['SubState']) == ('inactive', 'dead')
-                    and state['MainPID'] == state['ControlPID'] == '0'
-                    and not any(unit_member(proc, unit) for proc in processes)):
-                raise JobEntered('restore-job-observation-drift')
-            m.require(observed_jobs.get(unit) == state['Job'], 'restore-job-observation-drift')
+            sample = self.release_sample() if not preparation and (unit, timer) in APP_ALLOWED else None
+            torn = sample is not None and unit in sample.torn
+            if sample is not None:
+                sample.observe(unit, state['Job'])
+                if torn:
+                    drift, entered_only = True, False
             members = tuple(proc for proc in processes if unit_member(proc,unit))
             active = state['ActiveState'],state['SubState']
             root_ids = {int(state[name]) for name in ('MainPID','ControlPID') if state[name] != '0'}
             queued = state['Job'] not in ('','0')
+            observed = observed_jobs.get(unit)
+            if (sample is not None and members and active == ('inactive', 'dead')
+                    and not queued and not root_ids and sample.verified.get(unit) == members):
+                # The actor check repeats classification against the original
+                # inventory. Only an already authenticated root may have exited.
+                admitted.extend(members)
+                drift, entered_only = True, False
+                continue
+            if not preparation and (unit, timer) in APP_ALLOWED and not members:
+                entered = observed in ('', '0') and queued and int(state['Job']) > 0
+                drained = observed not in (None, '', '0') and not queued
+                if active == ('inactive', 'dead') and not root_ids and (entered or drained):
+                    drift = True
+                    entered_only &= entered
+                    continue
+                # A new root needs fresh attribution or exact exit proof.
+                if (active in BUSY and (entered or observed == state['Job']
+                                        or sample is not None and drained)
+                        and state['ControlPID'] == '0' and root_ids and root_ids.isdisjoint(by_pid)):
+                    pending.extend((unit, pid) for pid in root_ids)
+                    drift, entered_only = True, False
+                    continue
+                if active in BUSY and entered and not root_ids:
+                    drift, entered_only = True, False
+                    continue
+            m.require(torn or observed == state['Job'], 'restore-job-observation-drift')
             matching_queue = tuple(row for row in frame.systemd_jobs if row[1] == unit)
-            m.require(matching_queue == ((state['Job'],unit),) if queued else matching_queue == (),
+            m.require(torn or matching_queue == (((state['Job'],unit),) if queued else ()),
                       'restore-systemd-job-attribution')
             if active == ('inactive','dead') and not queued and not root_ids and not members:
                 continue
@@ -216,10 +249,36 @@ class Classifier:
                     m.require(not any(token in text for token in ('/apt-get', '/apt ', '/dpkg',
                               'apt.systemd.daily', 'unattended-upgrade', APT_HELPER)),
                               'restore-preparation-os-writer')
-            m.require(self._state(unit) == state, 'restore-unit-observation-changed')
+            after = self._state(unit)
+            if sample is not None:
+                sample.observe(unit, after['Job'])
+                if (not members and not root_ids and queued and after['Job'] in (state['Job'], '', '0')
+                        and (after['ActiveState'], after['SubState']) in BUSY
+                        and after['ControlPID'] == '0' and int(after['MainPID']) > 1
+                        and int(after['MainPID']) not in by_pid):
+                    pending.append((unit, int(after['MainPID'])))
+                    drift, entered_only = True, False
+                    continue
+                if state['MainPID'] != '0' and state['ControlPID'] == '0':
+                    pid = int(state['MainPID'])
+                    m.require(sample.roots.setdefault(unit, by_pid[pid]) == by_pid[pid],
+                              'restore-root-replaced')
+                    sample.live[unit] = pid
+                    if len(members) == 1:
+                        sample.verified[unit] = members
+                if (after != state and after['Job'] in ('', '0')
+                        and (after['ActiveState'], after['SubState']) == ('inactive', 'dead')
+                        and after['MainPID'] == after['ControlPID'] == '0'
+                        and (not members or sample.verified.get(unit) == members)):
+                    admitted.extend(members)
+                    drift, entered_only = True, False
+                    continue
+            m.require(after == state, 'restore-unit-observation-changed')
             admitted.extend(members)
             pairs.append((unit,timer))
         m.require(self.boundary() is True, 'restore-boundary')
+        if drift:
+            raise JobEntered(tuple(admitted), tuple(pending), entered_only)
         return tuple(admitted), tuple(pairs)
 
     def process_contract_preparation(self, processes, rows, host_pins, allowed_timer_names, frame) -> DrainActivities:

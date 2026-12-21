@@ -27,7 +27,10 @@ import maintenance_unit_files as unit_files
 from maintenance_timers import TrustedFile
 
 STATE_PROPERTIES = 'Id,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,SubState,MainPID,ControlPID,Job'
-RESTORE_UNITS = tuple(timer[:-6]+'.service' for timer in m.TIMERS) + ('apt-daily.service','apt-daily-upgrade.service')
+APP_COMPLETION_PROPERTIES = (STATE_PROPERTIES + ',Type,Result,ExecMainStatus,ExecMainPID,'
+    'ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic,InvocationID,TriggeredBy')
+APP_UNITS = tuple(timer[:-6]+'.service' for timer in m.TIMERS)
+RESTORE_UNITS = APP_UNITS + ('apt-daily.service','apt-daily-upgrade.service')
 
 def signature(info):
     return tuple(getattr(info, name) for name in ('st_dev', 'st_ino', 'st_mode',
@@ -209,10 +212,12 @@ class Readers:
 
     def _show(self, unit, properties):
         allowed = set(self.manifest['idle_boundary']['job_units']) | set(self.manifest['worker_units']) | set(RESTORE_UNITS)
-        m.require(unit in allowed and properties in ('Job',
-            'ActiveState,SubState,MainPID,Job,Result,ExecMainStatus,NeedDaemonReload', STATE_PROPERTIES), 'show-scope')
+        m.require(unit in allowed and (properties == APP_COMPLETION_PROPERTIES and unit in APP_UNITS
+            or properties in ('Job',
+            'ActiveState,SubState,MainPID,Job,Result,ExecMainStatus,NeedDaemonReload', STATE_PROPERTIES)), 'show-scope')
         raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
-            '--no-ask-password', 'show', unit, '--property=' + properties],
+            '--no-ask-password', 'show', unit, '--property=' + properties,
+            *(['--all'] if properties == APP_COMPLETION_PROPERTIES else [])],
             timeout=5, stderr=subprocess.DEVNULL)
         m.require(len(raw) <= 16384, 'show-size')
         result = {}
@@ -354,15 +359,58 @@ class Readers:
         return int(ended)
 
     def _collection_job(self, job, boot, ended):
+        self._completed_job('sysstat-collect.service', 'sysstat-collect.timer', job, boot, ended)
+
+    def completed_app(self, unit, job, pid, boot, started_us):
+        """Prove a just-exited oneshot, never authorize a live process."""
+        self.boundary()
+        m.require(type(unit) is str and unit in APP_UNITS and type(job) is str
+                  and re.fullmatch('[1-9][0-9]{0,9}', job)
+                  and (pid is None or type(pid) is int and pid > 1)
+                  and type(boot) is str and re.fullmatch('[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot)
+                  and type(started_us) is int and started_us > 0, 'app-completion-scope')
+        timer = unit[:-8] + '.timer'
+        row = self._show(unit, APP_COMPLETION_PROPERTIES)
+        expected = dict(Id=unit, Type='oneshot', LoadState='loaded', ActiveState='inactive',
+            SubState='dead', Result='success', MainPID='0', ControlPID='0',
+            ExecMainStatus='0', DropInPaths='', NeedDaemonReload='no', TriggeredBy=timer,
+            FragmentPath='/etc/systemd/system/'+unit)
+        m.require(type(row) is dict and set(row) == set(APP_COMPLETION_PROPERTIES.split(','))
+                  and all(row.get(k) == v for k, v in expected.items()) and row['Job'] in ('', '0')
+                  and type(row['ExecMainPID']) is str and re.fullmatch('[1-9][0-9]{0,9}', row['ExecMainPID'])
+                  and 1 < int(row['ExecMainPID']) <= 4194304
+                  and (pid is None or row['ExecMainPID'] == str(pid))
+                  and all(type(row[k]) is str and re.fullmatch('[1-9][0-9]{0,19}', row[k])
+                          for k in ('ExecMainStartTimestampMonotonic','ExecMainExitTimestampMonotonic'))
+                  and type(row['InvocationID']) is str and re.fullmatch('[0-9a-f]{32}', row['InvocationID'])
+                  and row['InvocationID'] != '0'*32, 'app-completion-state')
+        began = int(row['ExecMainStartTimestampMonotonic'])
+        ended = int(row['ExecMainExitTimestampMonotonic'])
+        m.require(0 < began <= ended <= time.monotonic_ns()//1000 and started_us <= ended,
+                  'app-completion-window')
+        try:
+            self._completed_job(unit, timer, job, boot, ended, row['InvocationID'])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise m.Rejected('app-completion-malformed') from None
+        m.require(self._show(unit, APP_COMPLETION_PROPERTIES) == row, 'app-completion-drift')
+        self.boundary()
+        return True
+
+    def _completed_job(self, unit, timer, job, boot, ended, expected_invocation=None):
         # Query the latest pair, not a filtered historical match: a different
         # invocation between list-jobs and proof must invalidate the sample.
         raw = subprocess.check_output(['/usr/bin/journalctl', '-b', '_PID=1',
-            'UNIT=sysstat-collect.service', 'JOB_TYPE=start', '-n', '2', '-o', 'json',
+            'UNIT='+unit, 'JOB_TYPE=start', '-n', '2', '-o', 'json',
             '--output-fields=JOB_ID,MESSAGE_ID,JOB_RESULT,INVOCATION_ID,_BOOT_ID',
             '--no-pager'], timeout=5, stderr=subprocess.DEVNULL)
         m.require(len(raw) <= 8192 and len(raw.splitlines()) == 2, 'idle-collection-journal')
         start, done = (json.loads(line) for line in raw.splitlines())
         invocation = start.get('INVOCATION_ID')
+        if expected_invocation is not None:
+            m.require(invocation == expected_invocation
+                      and 0 < int(start['__MONOTONIC_TIMESTAMP']) <= ended
+                      and int(done['__MONOTONIC_TIMESTAMP']) <= time.monotonic_ns()//1000,
+                      'app-completion-invocation')
         m.require(type(invocation) is str and re.fullmatch('[0-9a-f]{32}', invocation)
                   and all(row.get('JOB_ID') == job and row.get('INVOCATION_ID') == invocation
                           and row.get('_BOOT_ID') == boot.replace('-', '') for row in (start,done))
@@ -373,13 +421,13 @@ class Readers:
                   'idle-collection-job-mismatch')
         self.boundary()
         raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
-            '--no-ask-password', 'list-timers', '--output=json', 'sysstat-collect.timer'],
+            '--no-ask-password', 'list-timers', '--output=json', timer],
             timeout=5, stderr=subprocess.DEVNULL)
         m.require(len(raw) <= 4096, 'idle-collection-timer-size')
         timers = json.loads(raw)
         m.require(type(timers) is list and len(timers) == 1
-                  and timers[0].get('unit') == 'sysstat-collect.timer'
-                  and timers[0].get('activates') == 'sysstat-collect.service'
+                  and timers[0].get('unit') == timer
+                  and timers[0].get('activates') == unit
                   and type(timers[0].get('last')) is int
                   and 0 <= int(start['__REALTIME_TIMESTAMP']) - timers[0]['last'] <= 1_000_000,
                   'idle-collection-trigger')
@@ -392,6 +440,9 @@ class Readers:
         for row in raw.decode('ascii').splitlines():
             cells = row.split()
             m.require(len(cells) == 4 and cells[0].isdigit(), 'job-queue-shape')
+            if cells[1] in APP_UNITS:
+                m.require(cells[2] == 'start' and cells[3] in ('waiting', 'running')
+                          and not cells[0].startswith('0'), 'idle-application-job')
             if cells[1] == 'sysstat-collect.service':
                 m.require(cells[2:] == ['start','running'] and int(cells[0]) > 0,
                           'idle-collection-job')

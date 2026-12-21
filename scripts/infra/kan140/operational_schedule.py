@@ -62,7 +62,8 @@ class Scheduling:
         self.scope,self.lock,self.readers,self.inventory = scope,lock,readers,inventory
         self.host,self.exercise = None,None
         self.classifier = Classifier(manifest,source_reader=readers.source,state_reader=readers.state,
-            image_reader=readers.image,actor_contract=readers.actors,boundary=supervision_check)
+            image_reader=readers.image,actor_contract=readers.actors,boundary=supervision_check,
+            release_sample=lambda: self.check.sample)
         observed = inventory()
         m.require(observed['units'] == scope.host_pins.units and observed['sources'] == scope.host_pins.sources,
                   'schedule-original-pins')
@@ -73,42 +74,54 @@ class Scheduling:
             self.release,self.classify,supervision_check)
         self.check = b.BootstrapReadCheck(scope,manifest,approved_sha256,lock=lock,bindings=bindings,
             original_states=original,boot_id=manifest['shutdown_helper']['identity']['boot_id'],
-            deadline=deadline,clock=clock,read_seconds=20)
+            deadline=deadline,clock=clock,read_seconds=20,
+            completed_app=getattr(readers, 'completed_app', None))
         self.bootstrap = e.Bootstrap(scope,lock,self.check,supervision_check,deadline=deadline,clock=clock)
 
     def release(self):
         return None if self.exercise is None else self.exercise.release
 
-    def _job_entered(self, frame, processes, rows):
+    def _job_entered(self, frame, processes, rows, drift):
         # Discard only an otherwise clean sample. A second observation must
         # never erase evidence of a foreign actor, lock, queue or update.
-        self.check._updates(frame, ())
-        self.check._queues(frame, (), ())
-        m.require(self.readers.actors(processes, rows, self.scope.host_pins, admitted=()) is True,
+        if self.check.release_units:
+            self.check.release_queue_changed(frame)
+            admitted = drift.admitted
+        else:
+            m.require(drift.entered_only, 'restore-job-observation-drift')
+            self.check._updates(frame, ())
+            self.check._queues(frame, (), ())
+            admitted = ()
+        m.require(self.readers.actors(processes, rows, self.scope.host_pins, admitted=admitted) is True,
                   'restore-actor-contract')
-        raise b.AppJobEntered('restore-job-observation-drift') from None
+        raise b.AppJobEntered('restore-job-observation-drift', pending=drift.pending) from None
 
     def classify(self, context, processes, rows, frame):
         try:
             return self.classifier.classify(context, processes, rows, frame)
-        except JobEntered:
-            self._job_entered(frame, processes, rows)
+        except JobEntered as drift:
+            self._job_entered(frame, processes, rows, drift)
 
     def actor_contract(self, processes, rows, pins):
         m.require(pins == self.scope.host_pins, 'schedule-actor-pins')
         context = self.check._context(self.host,self.release()) if self.host is not None else None
         held = self.lock.held()
-        resample = context is not None and self.check.running and not held and self.host.restoring
+        resample = context is not None and self.check.running and (
+            bool(self.check.release_units) or not held and self.host.restoring)
         frame = None
         if context is not None:
             frame = self.check._idle() if resample else self.readers.idle()
+        changed = self.check.release_units and self.check.release_queue_changed(frame)
         try:
-            return self.classifier.process_contract(processes,rows,pins,context=context,
+            result = self.classifier.process_contract(processes,rows,pins,context=context,
                 held=held,frame=frame)
-        except JobEntered:
+        except JobEntered as drift:
             if not resample:
                 raise
-            self._job_entered(frame, processes, rows)
+            self._job_entered(frame, processes, rows, drift)
+        if changed and result is True:
+            raise b.AppJobEntered('restore-job-observation-drift')
+        return result
 
     def bind_host(self, host):
         m.require(self.host is None and type(host) is h.HostScheduling and host.lock is self.lock
