@@ -1,7 +1,7 @@
 """EXPLICIT OFFLINE SYNTHETIC integration, not Linux/production safety proof.
 
 No SSH, live services, kernel locks, root
-files or production readers execute. Real Scheduling/BootstrapReadCheck,
+files are accessed. Real Scheduling/BootstrapReadCheck,
 Classifier, MaintenanceExercise, HostScheduling, Exclusion and TwoPhaseRelease
 share the existing SyntheticFixture's in-memory transports and persistence.
 Run: python -B -m unittest operational_schedule_test
@@ -164,12 +164,13 @@ class SyntheticWorld:
         return tuple(result)
 
     def inventory(self):
+        self.snapshot = self.processes()
         return dict(units=self.f.scope.host_pins.units, sources=self.f.scope.host_pins.sources,
-                    states=copy.deepcopy(self.f.rows), processes=self.processes())
+                    states=copy.deepcopy(self.f.rows), processes=self.snapshot)
 
     def actors(self, processes, rows, pins, *, admitted):
         assert pins == self.f.scope.host_pins
-        assert processes == self.processes()
+        assert processes == self.snapshot
         assert rows == self.f.rows
         cron = tuple(p for p in processes if p.cgroup == '0::/system.slice/cron.service')
         valid_cron = all(p.pid == int(rows['cron.service']['MainPID'])
@@ -224,12 +225,122 @@ class SyntheticWorld:
         return self.f.exercise.run()
 
 
+class CronOverlap(SyntheticWorld):
+    """#204: both oneshots span cron start; stat disappears during classification."""
+    monitors = {900: ('kan133-monitor.service', '41'), 901: ('kan135-monitor.service', '42')}
+
+    def manifest_setup(self, fx):
+        super().manifest_setup(fx)
+        path = '/usr/bin/docker'
+        self.binaries[path] = x.BinaryIdentity(path, 'd'*64, 0, 0, 0o755)
+        fx.manifest['binaries'][path] = asdict(self.binaries[path])
+
+    def __init__(self, operation, *, both=False, fault=None):
+        self.operation, self.fault = operation, fault
+        self.exits = (901, 900) if both else (901,)
+        if fault == 'child':
+            self.exits = (902,)
+        self.missing, self.proofs, self.frames = [], [], []
+        self.waits = []
+        self.target = False
+        super().__init__()
+        f = self.f
+        f.original_timers = tuple(replace(s, active=True) for s in f.original_timers)
+        f.harness.timers.states = f.original_timers
+        run, check = f.host.runner, f.bootstrap.check
+
+        def start(verb, unit):
+            if (verb, unit) == ('start', 'cron.service'):
+                for pid, (service, job) in self.monitors.items():
+                    argv, binary, _ = r.PROFILES[service][0]
+                    pin = self.binaries[binary]
+                    self.images[pid] = r.ProcessImage(pid, str(1000+pid), 1, argv,
+                        pin.target, pin.sha256, 0, '0::/system.slice/'+service)
+                    self.state(service).update(ActiveState='activating', SubState='start',
+                                               MainPID=str(pid), Job=job)
+                if fault in ('child', 'settle'):
+                    self.images[902] = r.ProcessImage(902, '1902', 900,
+                        ('docker', 'service', 'ls', '--format', '{{json .}}'),
+                        '/usr/bin/docker', 'd'*64, 0, self.images[900].cgroup)
+            run(verb, unit)
+
+        def policy(scope, name):
+            self.target = (name == operation and f.lock.held() == (name == 'host-journal')
+                           and ('start', 'cron.service') in f.commands and not self.missing)
+            try:
+                return check(scope, name)
+            finally:
+                self.target = False
+
+        f.host.runner, f.bootstrap.check = start, policy
+        sleep = f.host.sleep
+
+        def settle(seconds):
+            sleep(seconds)
+            if self.target:
+                self.waits.append((seconds, f.lock.held()))
+                if fault == 'settle':
+                    # #204 relative to cron: kan135 ended ~490ms later, kan133 ~2504ms.
+                    elapsed = sum(duration for duration, _ in self.waits)
+                    for pid, delay in ((902, 0.2), (901, 0.49), (900, 2.504)):
+                        if elapsed >= delay and pid in self.images:
+                            self.finish(pid)
+
+        f.host.sleep = settle
+
+    def finish(self, pid):
+        del self.images[pid]
+        if pid in self.monitors:
+            unit, _ = self.monitors[pid]
+            self.states[unit] = dict(self.states[unit], ActiveState='inactive', SubState='dead',
+                                     MainPID='0', Job='0')
+
+    def inventory(self):
+        if self.target and self.fault == 'argv':
+            image = self.images[901]
+            self.images[901] = replace(image, argv=(*image.argv, '--foreign'))
+        evidence = super().inventory()
+        if self.target:
+            self.frames.append((tuple(self.images), self.f.lock.held(), self.scheduling.check.until,
+                                tuple(self.f.commands), self.f.host_journal.value['start_intent']))
+        return evidence
+
+    def image(self, proc):
+        if not self.target or proc.pid not in self.exits:
+            return super().image(proc)
+        self.missing.append(proc.pid)
+        self.finish(proc.pid)
+        path = Path('/proc') / str(proc.pid) / 'stat'
+        error = PermissionError if self.fault == 'permission' else FileNotFoundError
+        reader = object.__new__(schedule.Readers)
+        reader.boundary = Mock(return_value=True)
+        with patch('builtins.open', side_effect=error(13 if error is PermissionError else 2,
+                                                     'synthetic', str(path))) as opened:
+            try:
+                return reader.image(proc)
+            finally:
+                opened.assert_called_once_with(path, 'rb', buffering=0)
+
+    def completed_app(self, unit, job, pid, boot, started_us):
+        self.proofs.append((unit, job, pid, boot))
+        return (self.monitors.get(pid) == (unit, job) and boot == self.boot
+                and pid not in self.images and pid != self.fault)
+
+
 class SchedulingIntegrationTests(unittest.TestCase):
     def setUp(self):
         guards = ExitStack()
         self.addCleanup(guards.close)
         for target in ('builtins.open', 'os.open', 'subprocess.Popen', 'socket.socket'):
             guards.enter_context(patch(target, side_effect=AssertionError('offline only: '+target)))
+
+    def assert_rejection_reason(self, error, reason):
+        reasons = []
+        while error is not None:
+            if isinstance(error, m.Rejected):
+                reasons.append(str(error))
+            error = error.__context__
+        self.assertIn(reason, reasons)
 
     def completed(self, world):
         f = world.f
@@ -298,6 +409,82 @@ class SchedulingIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(m.Rejected, 'manual-reconcile'):
             world.f.exercise.run()
         self.assertEqual(before, (world.f.commands, world.f.events))
+
+    def test_cron_checkpoint_overlapping_monitor_exits(self):
+        for operation in ('host-policy', 'host-journal'):
+            for both in (False, True):
+                with self.subTest(operation=operation, both=both):
+                    world = CronOverlap(operation, both=both)
+                    self.completed(world)
+                    self.assertCountEqual(world.missing, world.exits)
+                    self.assertCountEqual(world.proofs, [
+                        (*world.monitors[pid], pid, world.boot) for pid in world.exits])
+                    first, fresh = world.frames
+                    self.assertEqual(first[0], (900, 901))
+                    self.assertEqual(first[1], operation == 'host-journal')
+                    self.assertEqual(first[-1], 'cron.service')
+                    self.assertEqual(fresh[0], () if both else (900,))
+                    self.assertEqual(fresh[1:], first[1:])
+                    self.assertFalse(any(held for _, held in world.waits))
+
+    def test_cron_checkpoint_short_docker_child_settles_outside_lock(self):
+        world = CronOverlap('host-policy', fault='settle')
+        self.completed(world)
+        self.assertFalse(world.missing)
+        self.assertFalse(any(held for _, held in world.waits))
+        self.assertLessEqual(sum(duration for duration, _ in world.waits), 4.01)
+        self.assertCountEqual(world.proofs, [
+            (*pair, pid, world.boot) for pid, pair in world.monitors.items()])
+
+    def test_cron_docker_child_captured_before_exit(self):
+        for fault in (None, 'binary', 'parent', 'command'):
+            with self.subTest(fault=fault):
+                world = CronOverlap('host-journal', fault='child')
+                capture = world.processes
+
+                def processes():
+                    rows = capture()
+                    if not world.target or 902 not in world.images:
+                        return rows
+                    child = next(p for p in rows if p.pid == 902)
+                    parent = 901 if fault == 'parent' else 900
+                    digest = ('e' if fault == 'binary' else 'd') * 64
+                    argv = ('docker', 'stop', 'foreign') if fault == 'command' else child.argv
+                    proof = replace(child, monitor_child=(parent, digest), argv=argv)
+                    world.finish(902)
+                    return tuple(proof if p.pid == 902 else p for p in rows)
+
+                world.processes = processes
+                if fault is None:
+                    self.completed(world)
+                    self.assertTrue(any(held and any(p.pid == 902 for p in admitted)
+                                        for held, _, admitted in world.actor_reads))
+                else:
+                    with self.assertRaises(m.Rejected):
+                        world.run()
+                self.assertEqual(world.f.commands.count(('start', 'cron.service')), 1)
+
+    def test_cron_checkpoint_requires_each_exit_proof_and_real_enoent(self):
+        for operation in ('host-policy', 'host-journal'):
+            for fault in (900, 901, 'permission', 'child', 'argv'):
+                with self.subTest(operation=operation, fault=fault):
+                    world = CronOverlap(operation, both=isinstance(fault, int), fault=fault)
+                    with self.assertRaises(m.Rejected) as rejected:
+                        world.run()
+                    if fault == 'argv':
+                        self.assert_rejection_reason(rejected.exception, 'restore-root-command')
+                    self.assertTrue(world.missing)
+                    if isinstance(fault, str):
+                        self.assertEqual(world.missing, [902 if fault == 'child' else 901])
+                        self.assertFalse(world.proofs)
+                    else:
+                        self.assertIn((*world.monitors[fault], fault, world.boot), world.proofs)
+                    self.assertTrue(world.scheduling.check.failed)
+                    self.assertEqual(world.f.release_journal.value['stage'], 'released')
+                    self.assertEqual(world.f.host_journal.value['start_intent'], 'cron.service')
+                    self.assertEqual(world.f.commands, list(world.frames[0][3]))
+                    self.assertEqual(world.f.commands.count(('start', 'cron.service')), 1)
+                    self.assertFalse(world.f.lock.held())
 
     def monitor_checkpoint(self, *, overlap=False, fault=None):
         world = SyntheticWorld()
@@ -448,7 +635,8 @@ class SchedulingIntegrationTests(unittest.TestCase):
                 self.assertEqual(world.f.release_journal.value['start_intent'], 'kan135-monitor.timer')
                 self.assertEqual(world.f.commands.count(('start', 'kan135-monitor.timer')), 1)
 
-    def inject_job(self, world, *, repeat=False, foreign=False, first=False, overrides=None):
+    def inject_job(self, world, *, repeat=False, foreign=False, first=False, overrides=None,
+                   unit=None):
         scheduling = world.scheduling
         classifier = scheduling.classifier
         contract = classifier.classify if first else classifier.process_contract
@@ -471,7 +659,7 @@ class SchedulingIntegrationTests(unittest.TestCase):
             if (world.f.host.restoring and scheduling.check.running and not world.f.lock.held()
                     and (repeat or not hits)):
                 hits.append(scheduling.check.until)
-                state = world.states[world.apps[0]]
+                state = world.states[unit or world.apps[0]]
                 original = state.copy()
                 state.update(Job='23', **(overrides or {}))
                 try:
@@ -504,6 +692,28 @@ class SchedulingIntegrationTests(unittest.TestCase):
             self.completed(world)
             self.assertEqual(len(hits), 1)
             self.assertEqual(reads, ['inventory'])
+
+    def test_host_monitor_queue_disappears_only_with_completion(self):
+        unit = 'kan135-monitor.service'
+        for first in (True, False):
+            for verified in (True, False):
+                with self.subTest(first=first, verified=verified):
+                    world = SyntheticWorld()
+                    hits = self.inject_job(world, first=first, unit=unit)
+                    check = world.scheduling.check
+                    check.completed_app = Mock(return_value=verified)
+                    with patch.object(schedule.b, 'time', wraps=time) as clock:
+                        clock.monotonic_ns.return_value = 874000123456
+                        if verified:
+                            self.completed(world)
+                        else:
+                            with self.assertRaises(m.Rejected):
+                                world.run()
+                            self.assertTrue(check.failed)
+                            self.assertEqual(world.cron_pids, [42, 0])
+                    self.assertEqual(len(hits), 1)
+                    check.completed_app.assert_called_once_with(
+                        unit, '23', None, world.boot, 874000123)
 
     def test_job_with_failed_state_or_unseen_pid_cannot_resample(self):
         for first in (True, False):
@@ -544,8 +754,10 @@ class SchedulingIntegrationTests(unittest.TestCase):
             with self.subTest(foreign=foreign):
                 world = SyntheticWorld()
                 hits = self.inject_job(world, repeat=True, foreign=foreign)
-                with self.assertRaises(m.Rejected):
+                with self.assertRaises(m.Rejected) as rejected:
                     world.run()
+                if foreign:
+                    self.assert_rejection_reason(rejected.exception, 'bootstrap-systemd-queue')
                 self.assertEqual(len(hits), 1 if foreign else 2)
                 self.assertEqual(len(set(hits)), 1)
                 self.assertTrue(world.scheduling.check.failed)

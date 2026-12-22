@@ -411,6 +411,50 @@ class GuardTests(unittest.TestCase):
                 obj._path(path)
 
 
+class MonitorChildTests(unittest.TestCase):
+    status = b'Name:\tdocker\nUid:\t0\t0\t0\t0\n'
+    binary = b'synthetic docker executable'
+
+    def capture(self, *, status=status, parent=900):
+        path = Path('/proc/902')
+        group = '0::/system.slice/kan133-monitor.service\n'
+        image = io.BytesIO(self.binary)
+        image.fileno = Mock(return_value=42)
+        info = SimpleNamespace(st_mode=0o100755, st_size=len(self.binary), st_uid=0,
+                               st_gid=0, st_dev=1, st_ino=123, st_ctime_ns=456)
+        files = {'status': status, 'cmdline': b'docker\0service\0ls\0',
+                 'cgroup': group.encode(), 'stat': f'902 (docker) R {parent} 0'.encode()}
+        with patch.object(Path, 'open', autospec=True, return_value=image) as opened, \
+                patch.object(Path, 'stat', return_value=info), \
+                patch.object(h.os, 'fstat', return_value=info):
+            result = h._monitor_child(path, files.__getitem__, b'902 (docker) S 900 0',
+                                      ('docker', 'service', 'ls'), group)
+        opened.assert_called_once_with(path / 'exe', 'rb')
+        self.assertTrue(image.closed)
+        return result
+
+    def test_captures_second_stat_parent_and_binary_digest(self):
+        self.assertEqual(self.capture(), (b'902 (docker) R 900 0', (900, m.sha(self.binary))))
+
+    def test_each_uid_must_be_root(self):
+        for index in range(4):
+            with self.subTest(index=index):
+                uids = [b'0'] * 4
+                uids[index] = b'1000'
+                with self.assertRaisesRegex(m.Rejected, '^monitor-child-uid$'):
+                    self.capture(status=b'Uid:\t' + b'\t'.join(uids))
+
+    def test_invalid_status_rejected(self):
+        for status in (b'', b'Gid: 0 0 0 0', b'Uid: 0 0 0', b'Uid: 0 0 x 0',
+                       b'Uid: 0 0 0 0 0', self.status * 2):
+            with self.subTest(status=status), self.assertRaisesRegex(m.Rejected, '^monitor-child-uid$'):
+                self.capture(status=status)
+
+    def test_parent_changed_between_stat_reads(self):
+        with self.assertRaisesRegex(m.Rejected, '^monitor-child-parent$'):
+            self.capture(parent=901)
+
+
 class BoundaryTests(unittest.TestCase):
     def test_lock_acquisition_epoch_changes_only_after_owned_acquisition(self):
         runtime = SimpleNamespace(_lock_depth=0)

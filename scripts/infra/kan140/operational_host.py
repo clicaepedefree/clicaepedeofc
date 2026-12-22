@@ -5,6 +5,7 @@ No actions run on import. No retries after unknown command outcomes.
 """
 from contextlib import contextmanager
 import copy
+import hashlib
 import math
 import os
 from pathlib import Path, PurePosixPath
@@ -177,6 +178,7 @@ class Process:
     argv: tuple
     exe: str
     cgroup: str
+    monitor_child: tuple | None = None
 
 
 class FixedHostRunner:
@@ -269,6 +271,29 @@ def read_processes():
     raise m.Rejected('host-process-unstable')
 
 
+def _monitor_child(path, read, before, argv, group):
+    # Keep the executable open across the second identity read. Docker can
+    # finish before the classifier gets to this PID (or even during hashing).
+    with (path / 'exe').open('rb') as image:
+        info = os.fstat(image.fileno())
+        m.require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 100*1024*1024
+                  and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
+                  'monitor-child-executable')
+        uids = [line.split()[1:] for line in read('status').splitlines() if line.startswith(b'Uid:')]
+        m.require(uids == [[b'0'] * 4], 'monitor-child-uid')
+        m.require(read('cmdline') == b'\0'.join(a.encode() for a in argv) + b'\0'
+                  and read('cgroup').decode('ascii') == group
+                  and os.path.samestat(info, (path / 'exe').stat()), 'monitor-child-drift')
+        after = read('stat')
+        parent = lambda raw: int(raw.rsplit(b')', 1)[1].split()[1])
+        m.require(parent(before) == parent(after) > 1, 'monitor-child-parent')
+        digest = hashlib.file_digest(image, 'sha256').hexdigest()
+        end = os.fstat(image.fileno())
+        m.require((info.st_size, info.st_ctime_ns) == (end.st_size, end.st_ctime_ns),
+                  'monitor-child-binary-drift')
+        return after, (parent(after), digest)
+
+
 def _read_process_snapshot(deadline):
     result = []
     with os.scandir('/proc') as entries:
@@ -288,7 +313,11 @@ def _read_process_snapshot(deadline):
                 argv = tuple(p.decode('utf8', 'strict') for p in read('cmdline').split(b'\0') if p)
                 group = read('cgroup').decode('ascii')
                 exe = os.readlink(path / 'exe') if argv else ''
-                after = read('stat')
+                child = None
+                if exe == '/usr/bin/docker' and group.splitlines() == ['0::/system.slice/kan133-monitor.service']:
+                    after, child = _monitor_child(path, read, before, argv, group)
+                else:
+                    after = read('stat')
             except (FileNotFoundError, ProcessLookupError):
                 # A missing exe alone does not establish exit. A live or
                 # recycled PID at this path makes the failure ambiguous.
@@ -299,7 +328,7 @@ def _read_process_snapshot(deadline):
                 raise
             identity = lambda raw: raw.rsplit(b')', 1)[1].split()[19]
             m.require(identity(before) == identity(after), 'host-process-reused')
-            result.append(Process(int(entry.name), identity(before).decode('ascii'), argv, exe, group))
+            result.append(Process(int(entry.name), identity(before).decode('ascii'), argv, exe, group, child))
     return tuple(result)
 
 
@@ -388,6 +417,7 @@ class HostScheduling:
                           for p,_ in approved_pins.sources), 'host-source-path')
         self.journal,self.check,self.pins = journal,policy_check,approved_pins
         self.inventory,self.runner,self.lock = inventory,runner,lock
+        self.restore_observation = None
         self.process_contract,self.complete = process_contract,completion_check
         self.clock,self.sleep = clock,sleep
         self.used,self.failed,self.ready = False,False,False
@@ -402,7 +432,10 @@ class HostScheduling:
 
     def _observe(self):
         self._gate()
-        evidence = self.inventory()
+        # Native restoration runs this same contract inside the full frame;
+        # a torn read replaces rows and processes together.
+        checked = self.restoring and self.restore_observation is not None
+        evidence = self.restore_observation(self.process_contract) if checked else self.inventory()
         m.require(type(evidence) is dict and evidence['units'] == self.pins.units
                   and evidence['sources'] == self.pins.sources, 'host-pin-drift')
         rows,processes = evidence['states'],evidence['processes']
@@ -425,7 +458,7 @@ class HostScheduling:
                 m.require(self.restoring and not self.lock.held(),
                           'host-writer-process-active')
                 update_busy = True
-        m.require(self.process_contract(processes, copy.deepcopy(rows), self.pins) is True,
+        m.require(checked or self.process_contract(processes, copy.deepcopy(rows), self.pins) is True,
                   'host-process-contract-required')
         for unit,row in rows.items():
             job = row.get('Job')
