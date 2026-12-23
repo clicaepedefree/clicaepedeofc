@@ -235,7 +235,7 @@ class CronOverlap(SyntheticWorld):
         self.binaries[path] = x.BinaryIdentity(path, 'd'*64, 0, 0, 0o755)
         fx.manifest['binaries'][path] = asdict(self.binaries[path])
 
-    def __init__(self, operation, *, both=False, fault=None):
+    def __init__(self, operation, *, both=False, fault=None, release=False):
         self.operation, self.fault = operation, fault
         self.exits = (901, 900) if both else (901,)
         if fault == 'child':
@@ -249,9 +249,28 @@ class CronOverlap(SyntheticWorld):
         f.harness.timers.states = f.original_timers
         run, check = f.host.runner, f.bootstrap.check
 
+        trigger = ('start', 'kan135-monitor.timer' if release else 'cron.service')
+
+        def policy(scope, name):
+            self.target = (name == operation and f.lock.held() == (name == 'host-journal')
+                           and trigger in f.commands and not self.missing)
+            if self.target and release:
+                inject()
+            try:
+                return check(scope, name)
+            finally:
+                self.target = False
+
         def start(verb, unit):
-            if (verb, unit) == ('start', 'cron.service'):
+            if (verb, unit) == trigger:
+                inject()
+            run(verb, unit)
+
+        def inject():
+            if not self.missing:
                 for pid, (service, job) in self.monitors.items():
+                    if release and pid not in self.exits:
+                        continue
                     argv, binary, _ = r.PROFILES[service][0]
                     pin = self.binaries[binary]
                     self.images[pid] = r.ProcessImage(pid, str(1000+pid), 1, argv,
@@ -262,15 +281,6 @@ class CronOverlap(SyntheticWorld):
                     self.images[902] = r.ProcessImage(902, '1902', 900,
                         ('docker', 'service', 'ls', '--format', '{{json .}}'),
                         '/usr/bin/docker', 'd'*64, 0, self.images[900].cgroup)
-            run(verb, unit)
-
-        def policy(scope, name):
-            self.target = (name == operation and f.lock.held() == (name == 'host-journal')
-                           and ('start', 'cron.service') in f.commands and not self.missing)
-            try:
-                return check(scope, name)
-            finally:
-                self.target = False
 
         f.host.runner, f.bootstrap.check = start, policy
         sleep = f.host.sleep
@@ -315,7 +325,7 @@ class CronOverlap(SyntheticWorld):
         reader = object.__new__(schedule.Readers)
         reader.boundary = Mock(return_value=True)
         with patch('builtins.open', side_effect=error(13 if error is PermissionError else 2,
-                                                     'synthetic', str(path))) as opened:
+                                                     'synthetic', '/other' if self.fault == 'path' else str(path))) as opened:
             try:
                 return reader.image(proc)
             finally:
@@ -409,6 +419,23 @@ class SchedulingIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(m.Rejected, 'manual-reconcile'):
             world.f.exercise.run()
         self.assertEqual(before, (world.f.commands, world.f.events))
+
+    def test_release_checkpoint_requires_proven_monitor_exit_before_confirmation(self):
+        for fault in (None, 901, 'permission', 'argv', 'path', 'both'):
+            with self.subTest(fault=fault):
+                world = CronOverlap('host-journal', release=True, fault=fault, both=fault == 'both')
+                if fault in (None, 'both'):
+                    self.completed(world)
+                    self.assertCountEqual(world.proofs, [
+                        (*world.monitors[pid], pid, world.boot) for pid in world.exits])
+                    self.assertEqual(len(world.frames), 2)
+                    self.assertEqual(world.frames[0][1:], world.frames[1][1:])
+                else:
+                    with self.assertRaises(m.Rejected):
+                        world.run()
+                    self.assertEqual(world.f.release_journal.value['start_intent'], 'kan135-monitor.timer')
+                self.assertEqual(world.f.commands.count(('start', 'kan135-monitor.timer')), 1)
+                self.assertFalse(world.waits)
 
     def test_cron_checkpoint_overlapping_monitor_exits(self):
         for operation in ('host-policy', 'host-journal'):

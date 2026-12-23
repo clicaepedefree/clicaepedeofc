@@ -455,17 +455,18 @@ class BootstrapReadCheck:
             activities, busy_units = (), self.release_units
             drift = exc
             job_entered = True
-        if self.sample and self.sample.host_phase and not job_entered:
+        if self.sample and not job_entered:
             required = dict(pending)
-            for unit in self.sample.jobs:
-                required.setdefault(unit, None)
+            if self.sample.host_phase:
+                for unit in self.sample.jobs:
+                    required.setdefault(unit, None)
             for unit, pid in self.sample.seen.items():
                 m.require(required.get(unit) in (None, pid), 'bootstrap-root-replaced')
                 required[unit] = pid
             pending = required.items()
         for unit, pid in pending:
             vanished = unit in self.sample.jobs and unit not in self.initial_jobs
-            if self.sample.host_phase and unit in self.sample.jobs:
+            if (self.sample.host_phase or unit in self.sample.seen) and unit in self.sample.jobs:
                 vanished = unit not in busy_units
                 m.require(unit not in self.sample.exited or vanished, 'bootstrap-root-reappeared')
             if pid is not None and self.sample.live.get(unit) == pid:
