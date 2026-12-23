@@ -19,7 +19,7 @@ CANONICAL = Path('/opt/clicaepede/kan133')
 PINS = {
     'runtime.py': '41f2b899cc2e77a018ddc7e0a7fd1fcded6368209d8b299523346ada446baed3',
     'backup.py': '5152f3ff2d94119ce1b851ceae4a03b8d23a6ff63bdc15c724a132017d5a0308',
-    'restore.py': '651074c911f8a47b36b54f71de0b703e9b9cdcae1b436efa92bcfb6963a991dc',
+    'restore.py': 'fe63b71c2fbaa46bd9fca64ebafc5094c8dc9c739259f3f7fe0f22db262b8529',
     'restore-offsite.py': '92d4077e68299f3f1e53ab7417ecb9154a22fda7b6ba56827e71538146ffcb7b',
 }
 BOUND_BACKUP = None

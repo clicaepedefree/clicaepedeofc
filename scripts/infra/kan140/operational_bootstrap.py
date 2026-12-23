@@ -68,7 +68,7 @@ class AppJobEntered(m.Rejected):
 
 
 class ReleaseSample:
-    """Evidence shared only by the two observations of one locked journal gate."""
+    """Evidence local to one postcommit gate, including its single fresh read."""
     def __init__(self):
         self.started_us = time.monotonic_ns() // 1000
         self.jobs = {}
@@ -76,6 +76,10 @@ class ReleaseSample:
         self.verified = {}
         self.live = {}
         self.torn = set()
+        self.host_phase = False
+        self.exited = set()
+        self.seen = {}
+        self.settle_until = None
 
     def observe(self, unit, job):
         if job in ('', '0'):
@@ -431,6 +435,14 @@ class BootstrapReadCheck:
             self._process(proc)
         m.require(len({p.pid for p in processes}) == len(processes), 'bootstrap-process-reused')
         frame = self._idle()
+        if (self.sample and self.sample.host_phase and not held
+                and (frame.unclassified_updates or any(owners for _, owners in frame.apt_locks)
+                     or any(unit.startswith('apt-') for _, unit in frame.systemd_jobs))):
+            # Keep the strict, independently attributed OS path. Never discard
+            # an updater observation as a torn application sample.
+            m.require(not pending and not self.sample.jobs, 'bootstrap-update-during-resample')
+            self.sample = None
+            self.release_units = ()
         if self.release_units:
             self.release_queue_changed(frame)
         job_entered = False
@@ -443,8 +455,19 @@ class BootstrapReadCheck:
             activities, busy_units = (), self.release_units
             drift = exc
             job_entered = True
+        if self.sample and self.sample.host_phase and not job_entered:
+            required = dict(pending)
+            for unit in self.sample.jobs:
+                required.setdefault(unit, None)
+            for unit, pid in self.sample.seen.items():
+                m.require(required.get(unit) in (None, pid), 'bootstrap-root-replaced')
+                required[unit] = pid
+            pending = required.items()
         for unit, pid in pending:
             vanished = unit in self.sample.jobs and unit not in self.initial_jobs
+            if self.sample.host_phase and unit in self.sample.jobs:
+                vanished = unit not in busy_units
+                m.require(unit not in self.sample.exited or vanished, 'bootstrap-root-reappeared')
             if pid is not None and self.sample.live.get(unit) == pid:
                 continue
             if pid is None and not vanished:
@@ -513,8 +536,9 @@ class BootstrapReadCheck:
             raise drift
         if job_entered:
             raise AppJobEntered('restore-job-observation-drift')
+        return evidence
 
-    def __call__(self, scope: ExerciseScope, operation: str) -> bool:
+    def __call__(self, scope: ExerciseScope, operation: str, *, inventory=False):
         m.require(not self.failed and not self.running, 'bootstrap-manual-reconcile-required')
         self.running = True
         try:
@@ -531,16 +555,21 @@ class BootstrapReadCheck:
                 m.require(self._read(self.preparation_check, scope, host, release) is True,
                           'bootstrap-preparation-unproven')
             x.Exclusion._sources(self)
-            if (held and operation == 'host-journal' and context is not None
+            host_phase = (context is not None and host.restoring
+                          and release.value['stage'] == 'released'
+                          and operation in ('host-policy', 'host-journal'))
+            m.require(not inventory or host_phase and not held, 'bootstrap-inventory-scope')
+            if host_phase or (held and operation == 'host-journal' and context is not None
                     and not host.restoring and host.value['stage'] == 'owner-routes-committed'
                     and release.value['stage'] in ('timer-start-intent', 'timer-start-confirmed')):
                 self.release_units = tuple(unit for unit, timer in context.allowed_pairs
                                            if timer in m.TIMERS)
                 self.sample = ReleaseSample()
+                self.sample.host_phase = host_phase
             try:
-                self._host_frame(host, context, held)
+                evidence = self._host_frame(host, context, held)
             except AppJobEntered as drift:
-                # One full read, no sleep, command, journal replay or deadline reset.
+                # One fresh frame, no effect replay or deadline reset.
                 m.require(bool(self.release_units) or (not held and context is not None and host.restoring
                           and release.value['stage'] == 'released'
                           and self.lock.held() is False), 'bootstrap-resample-scope')
@@ -551,7 +580,9 @@ class BootstrapReadCheck:
                     m.require(self._read(self.preparation_check, scope, host, release) is True,
                               'bootstrap-preparation-unproven')
                 x.Exclusion._sources(self)
-                pending = dict(drift.pending)
+                pending = {}
+                for unit, pid in drift.pending:
+                    m.require(pending.setdefault(unit, pid) == pid, 'bootstrap-root-replaced')
                 if self.sample:
                     for unit, pid in self.sample.live.items():
                         m.require(pending.setdefault(unit, pid) == pid, 'bootstrap-root-replaced')
@@ -559,12 +590,12 @@ class BootstrapReadCheck:
                     # if the job is absent from the replacement frame.
                     for unit in self.sample.jobs:
                         pending.setdefault(unit, None)
-                self._host_frame(host, context, held, pending.items())
+                evidence = self._host_frame(host, context, held, tuple(pending.items()))
             self._boundary(held)
             m.require(self._instances() == (host, release)
                       and self._context(host, release) == context, 'bootstrap-instance-drift')
             self._time()
-            return True
+            return evidence if inventory else True
         except BaseException:
             self.failed = True
             raise m.Rejected('bootstrap-read-rejected-manual-reconcile') from None

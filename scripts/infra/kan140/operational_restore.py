@@ -12,8 +12,10 @@ capture before the initial effect, and validates all frame jobs/scopes and idle
 conditions. DrainActivities is neither a commit proof nor permission to mutate.
 """
 from dataclasses import dataclass
+import errno
 import json
-from pathlib import PurePosixPath
+import re
+from pathlib import Path, PurePosixPath
 
 import maintenance_fence as m
 from maintenance_timers import TrustedFile
@@ -58,6 +60,7 @@ PROFILES = {
 }
 ALLOWED = tuple((unit, unit[:-8]+'.timer') for unit in PROFILES)
 APP_ALLOWED = tuple(pair for pair in ALLOWED if pair[1] in m.TIMERS)
+MONITORS = ('kan133-monitor.service', 'kan135-monitor.service')
 BUSY = (('active','running'), ('activating','start'), ('activating','start-pre'),
         ('activating','start-post'), ('deactivating','stop'), ('deactivating','stop-post'))
 
@@ -126,17 +129,45 @@ class Classifier:
                   and m.hex_pin(value.sha256), 'restore-process-image')
         return value
 
-    def _root(self, unit, proc, image):
-        m.require(image.uid == 0, 'restore-root-uid')
+    def _monitor_members(self, members):
+        children = tuple(p for p in members if p.monitor_child is not None)
+        if not children:
+            return members, ()
+        roots = tuple(p for p in members if p.monitor_child is None)
+        m.require(len(roots) == len(children) == 1, 'restore-monitor-family')
+        child = children[0]
+        parent, digest = child.monitor_child
+        pin = self.manifest['binaries'].get('/usr/bin/docker')
+        m.require(type(parent) is int and parent == roots[0].pid and type(pin) is dict
+                  and pin['target'] == child.exe == '/usr/bin/docker' and m.hex_pin(digest)
+                  and pin['sha256'] == digest and pin['uid'] == pin['gid'] == 0
+                  and pin['mode'] in (0o700, 0o755)
+                  and child.cgroup.splitlines() == ['0::/system.slice/kan133-monitor.service'],
+                  'restore-monitor-child')
+        argv = child.argv
+        m.require(argv == ('docker', 'service', 'ls', '--format', '{{json .}}')
+                  or len(argv) == 5 and argv[:2] == ('docker', 'ps') and argv[2] in ('-q', '-aq')
+                  and argv[3] == '--filter' and re.fullmatch(
+                      r'label=com\.docker\.swarm\.service\.name=(?:clica-evolution-qa_(?:postgres|redis|evolution)|easypanel(?:-traefik)?)', argv[4])
+                  or len(argv) == 5 and argv[:4] == ('docker', 'inspect', '--format', '{{json .State}}')
+                  and re.fullmatch('[0-9a-f]{12,64}', argv[4]), 'restore-monitor-child-command')
+        return roots, children
+
+    def _profile(self, unit, image):
         profiles = [profile for profile in PROFILES[unit] if image.argv == profile[0]]
         m.require(len(profiles) == 1, 'restore-root-command')
         _, binary, script = profiles[0]
         pin = self.manifest['binaries'].get(binary)
         m.require(type(pin) is dict and image.exe == pin.get('target')
-                  and image.sha256 == pin.get('sha256') and pin.get('uid') == pin.get('gid') == 0
+                  and pin.get('uid') == pin.get('gid') == 0
                   and pin.get('mode') in (0o700,0o755), 'restore-root-binary')
         if script is not None:
             self._file(script)
+        return pin
+
+    def _root(self, unit, proc, image):
+        m.require(image.uid == 0, 'restore-root-uid')
+        m.require(image.sha256 == self._profile(unit, image).get('sha256'), 'restore-root-binary')
 
     def classify(self, context, processes, rows, frame):
         m.require(self.boundary() is True and type(context) is b.RestoreContext
@@ -185,7 +216,13 @@ class Classifier:
             sample = self.release_sample() if not preparation and (unit, timer) in APP_ALLOWED else None
             torn = sample is not None and unit in sample.torn
             if sample is not None:
-                sample.observe(unit, state['Job'])
+                # A state-only queue entry with no PID was never a live root.
+                # Preserve the host's original entry-only fresh-read path.
+                if not (sample.host_phase and unit not in MONITORS
+                        and observed_jobs.get(unit) in ('', '0') and unit not in sample.jobs
+                        and state['MainPID'] == state['ControlPID'] == '0'
+                        and (state['ActiveState'], state['SubState']) == ('inactive', 'dead')):
+                    sample.observe(unit, state['Job'])
                 if torn:
                     drift, entered_only = True, False
             members = tuple(proc for proc in processes if unit_member(proc,unit))
@@ -193,6 +230,27 @@ class Classifier:
             root_ids = {int(state[name]) for name in ('MainPID','ControlPID') if state[name] != '0'}
             queued = state['Job'] not in ('','0')
             observed = observed_jobs.get(unit)
+            monitor = sample is not None and sample.host_phase and unit in MONITORS
+            if monitor and unit == 'kan133-monitor.service':
+                members, children = self._monitor_members(members)
+                # The remaining parent still needs normal root authentication
+                # or independent terminal evidence before this frame can pass.
+                admitted.extend(children)
+            if monitor and root_ids:
+                pid = int(state['MainPID'])
+                m.require(unit not in sample.exited and state['ControlPID'] == '0' and pid > 1
+                          and sample.seen.setdefault(unit, pid) == pid, 'restore-root-replaced')
+            if (monitor and len(members) == 1 and active == ('inactive', 'dead')
+                    and not queued and not root_ids and unit in sample.jobs):
+                proc = members[0]
+                m.require(proc.pid > 1 and sample.seen.setdefault(unit, proc.pid) == proc.pid,
+                          'restore-root-replaced')
+                self._profile(unit, proc)
+                sample.exited.add(unit)
+                pending.append((unit, proc.pid))
+                admitted.append(proc)
+                drift, entered_only = True, False
+                continue
             if (sample is not None and members and active == ('inactive', 'dead')
                     and not queued and not root_ids and sample.verified.get(unit) == members):
                 # The actor check repeats classification against the original
@@ -228,7 +286,22 @@ class Classifier:
             m.require(all(pid in by_pid and by_pid[pid] in members for pid in root_ids),
                       'restore-job-root-missing')
             m.require(root_ids or queued and not members, 'restore-unattributed-members')
-            images = {proc.pid:self._image(proc) for proc in members}
+            try:
+                images = {proc.pid:self._image(proc) for proc in members}
+            except FileNotFoundError as exc:
+                # Only a singleton systemd MainPID can be reconciled by the
+                # exact oneshot completion. Never infer a child's identity.
+                if not (monitor and len(members) == 1 and queued
+                        and root_ids == {members[0].pid} and exc.errno == errno.ENOENT
+                        and exc.filename in tuple(str(Path('/proc') / str(members[0].pid) / name)
+                            for name in ('stat', 'status', 'cmdline', 'exe', 'cgroup'))):
+                    raise
+                self._profile(unit, members[0])
+                sample.exited.add(unit)
+                pending.append((unit, members[0].pid))
+                admitted.extend(members)
+                drift, entered_only = True, False
+                continue
             for pid in root_ids:
                 self._root(unit,by_pid[pid],images[pid])
             for proc in members:
@@ -270,6 +343,8 @@ class Classifier:
                         and (after['ActiveState'], after['SubState']) == ('inactive', 'dead')
                         and after['MainPID'] == after['ControlPID'] == '0'
                         and (not members or sample.verified.get(unit) == members)):
+                    if monitor:
+                        sample.exited.add(unit)
                     admitted.extend(members)
                     drift, entered_only = True, False
                     continue

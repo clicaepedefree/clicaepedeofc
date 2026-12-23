@@ -24,7 +24,7 @@ import operational_exercise as e
 import operational_host as h
 import operational_proxy as proxy
 from operational_readers import Readers
-from operational_restore import Classifier, JobEntered
+from operational_restore import BUSY, MONITORS, Classifier, JobEntered
 import panel_client as panel
 import panel_preparation as prep
 
@@ -70,7 +70,7 @@ class Scheduling:
         original = tuple((unit,observed['states'][unit]['ActiveState'],observed['states'][unit]['SubState'])
                          for unit in h.HOST_UNITS)
         bindings = b.ReadBindings(readers.source,readers.directory,readers.binary,readers.flock,
-            inventory,self.actor_contract,readers.helper,readers.idle,lambda:self.host,
+            self._inventory,self.actor_contract,readers.helper,readers.idle,lambda:self.host,
             self.release,self.classify,supervision_check)
         self.check = b.BootstrapReadCheck(scope,manifest,approved_sha256,lock=lock,bindings=bindings,
             original_states=original,boot_id=manifest['shutdown_helper']['identity']['boot_id'],
@@ -80,6 +80,48 @@ class Scheduling:
 
     def release(self):
         return None if self.exercise is None else self.exercise.release
+
+    def _restore_observation(self, contract):
+        m.require(contract == self.actor_contract and self.host.inventory == self.inventory
+                  and self.lock.held() is False, 'schedule-restore-observation')
+        return self.check(self.scope, 'host-policy', inventory=True)
+
+    def _inventory(self):
+        sample = self.check.sample
+        if not sample or not sample.host_phase:
+            return self.inventory()
+        monitors = tuple(u for u in self.check.release_units if u in MONITORS)
+        # One settling window for both oneshots, before sampling short-lived
+        # docker descendants. Under backup.lock only capture identities.
+        held = self.lock.held()
+        if sample.settle_until is None:
+            sample.settle_until = min(self.check.until, self.check.clock() + 4)
+        until = sample.settle_until
+        for attempt in range(41):
+            busy = False
+            for unit in monitors:
+                row = self.check._read(self.classifier._state, unit)
+                sample.observe(unit, row['Job'])
+                state = row['ActiveState'], row['SubState']
+                if state == ('inactive', 'dead') and row['Job'] in ('', '0'):
+                    m.require(row['MainPID'] == row['ControlPID'] == '0', 'restore-monitor-idle')
+                    if unit in sample.jobs:
+                        sample.exited.add(unit)
+                    continue
+                m.require(state in BUSY + (('inactive', 'dead'),) and row['ControlPID'] == '0'
+                          and row['Job'] not in ('', '0') and unit not in sample.exited,
+                          'restore-monitor-state')
+                pid = int(row['MainPID'])
+                if pid:
+                    m.require(pid > 1 and sample.seen.setdefault(unit, pid) == pid,
+                              'restore-root-replaced')
+                busy = True
+            if not busy or held or self.check.clock() >= until or attempt == 40:
+                break
+            self.check._boundary(False)
+            self.host.sleep(min(0.1, max(0, until - self.check.clock())))
+            self.check._boundary(False)
+        return self.inventory()
 
     def _job_entered(self, frame, processes, rows, drift):
         # Discard only an otherwise clean sample. A second observation must
@@ -111,7 +153,10 @@ class Scheduling:
         frame = None
         if context is not None:
             frame = self.check._idle() if resample else self.readers.idle()
-        changed = self.check.release_units and self.check.release_queue_changed(frame)
+        # On the host path validate the actor queue after classification, as
+        # _job_entered does on drift. No foreign queue can reach acceptance.
+        host_frame = self.check.sample and self.check.sample.host_phase
+        changed = self.check.release_units and not host_frame and self.check.release_queue_changed(frame)
         try:
             result = self.classifier.process_contract(processes,rows,pins,context=context,
                 held=held,frame=frame)
@@ -119,6 +164,8 @@ class Scheduling:
             if not resample:
                 raise
             self._job_entered(frame, processes, rows, drift)
+        if host_frame:
+            changed = self.check.release_queue_changed(frame)
         if changed and result is True:
             raise b.AppJobEntered('restore-job-observation-drift')
         return result
@@ -128,6 +175,7 @@ class Scheduling:
                   and host.pins == self.scope.host_pins and host.check == self.bootstrap.host_policy,
                   'schedule-host-binding')
         self.host = host
+        host.restore_observation = self._restore_observation
 
     def bind_exercise(self, exercise):
         m.require(self.exercise is None and type(exercise) is e.MaintenanceExercise

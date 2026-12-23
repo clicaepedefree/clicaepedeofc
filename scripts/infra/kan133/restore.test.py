@@ -351,6 +351,13 @@ class CleanupTests(unittest.TestCase):
 
 
 class OrchestrationTests(Fixture):
+    def test_cleanup_reserve_across_clock_precision_boundary(self):
+        # The work and final deadlines straddle 1024s, with different float spacing.
+        with patch.object(restore.time, "monotonic", return_value=850.000000006):
+            validator = restore.Validator(self.root)
+        self.assertLessEqual(validator.work_end, validator.end - 30)
+        self.assertAlmostEqual(validator.work_end - validator.started, 170)
+
     """Fake daemon exercises the complete restore/cleanup order, not live proof."""
 
     def setUp(self):

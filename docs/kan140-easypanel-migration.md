@@ -315,6 +315,19 @@ Conflitos de identidade, atores estranhos, segunda leitura inconsistente
 ou falta de prova exigem reconciliacao. Um intent sem confirmacao nao
 indica que o comando falhou: conferir o estado real antes de recuperar.
 
+Na retomada do host, os monitores kan133 e kan135 ja estao ativos.
+Antes do inventario, fora de backup.lock, eles compartilham ate quatro
+segundos para terminar, dentro do prazo da leitura. Sob lock nao ha espera.
+Uma raiz que sai durante a leitura de /proc exige nova observacao completa
+e prova terminal do mesmo job. Nao ignorar erros genericos de leitura.
+
+Este ensaio exige ausencia de managed, ownership.json e lifecycle.json no
+preflight e na prova de conclusao. Assim, o monitor kan133 usa o caminho
+sem owner de runtime_observation(). O inventario captura o binario aberto,
+UID e parentesco do filho Docker antes que ele termine. Somente as consultas
+de collect() com executavel aprovado e pai autenticado sao aceitas nesse
+caminho. Comandos do modo gerenciado nao estao autorizados por esta regra.
+
 Inspecao real encontrou tambem cron de docker image prune e builder prune.
 Eles precisam integrar a politica de exclusao e a retomada documentada; os seis
 timers da biblioteca sozinhos nao abrangem todos os escritores do daemon.
@@ -434,8 +447,9 @@ demais tipos e digest identico ao anterior para dados antes aceitos.
 Codigos de erro Redis conhecidos sao expostos sem payload; texto desconhecido
 continua redigido e falha nunca se transforma em sucesso.
 
-O novo pin LF de restore.py e
-651074c911f8a47b36b54f71de0b703e9b9cdcae1b436efa92bcfb6963a991dc.
+O prazo de trabalho usa o limite final menos 30s para preservar a reserva
+de limpeza mesmo quando o relogio muda de precisao. Pin LF de restore.py:
+fe63b71c2fbaa46bd9fca64ebafc5094c8dc9c739259f3f7fe0f22db262b8529.
 NAO executar o novo rehearsal contra o canonico antigo nem contornar pins.
 Apos merge/revisao, instalar esse arquivo com backup, lock e hash exato;
 somente depois repetir o ensaio offsite e comprovar health/cleanup/recibo.
