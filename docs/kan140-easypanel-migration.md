@@ -447,8 +447,9 @@ demais tipos e digest identico ao anterior para dados antes aceitos.
 Codigos de erro Redis conhecidos sao expostos sem payload; texto desconhecido
 continua redigido e falha nunca se transforma em sucesso.
 
-O novo pin LF de restore.py e
-651074c911f8a47b36b54f71de0b703e9b9cdcae1b436efa92bcfb6963a991dc.
+O prazo de trabalho usa o limite final menos 30s para preservar a reserva
+de limpeza mesmo quando o relogio muda de precisao. Pin LF de restore.py:
+fe63b71c2fbaa46bd9fca64ebafc5094c8dc9c739259f3f7fe0f22db262b8529.
 NAO executar o novo rehearsal contra o canonico antigo nem contornar pins.
 Apos merge/revisao, instalar esse arquivo com backup, lock e hash exato;
 somente depois repetir o ensaio offsite e comprovar health/cleanup/recibo.

@@ -335,7 +335,7 @@ class Validator:
         self.secrets_relative = secrets_relative
         self.started = time.monotonic()
         self.end = self.started + seconds
-        self.work_end = self.started + min(WORK_SECONDS, seconds - 30)
+        self.work_end = min(self.started + WORK_SECONDS, self.end - 30)
         self.owner = "kan133-restore-" + uuid.uuid4().hex
         self.resources = []
         self.temp = None
