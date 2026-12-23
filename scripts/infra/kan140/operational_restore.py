@@ -230,7 +230,9 @@ class Classifier:
             root_ids = {int(state[name]) for name in ('MainPID','ControlPID') if state[name] != '0'}
             queued = state['Job'] not in ('','0')
             observed = observed_jobs.get(unit)
-            monitor = sample is not None and sample.host_phase and unit in MONITORS
+            # A released timer can dispatch during its own journal confirmation,
+            # before host restoration. Both checkpoints require the same PID proof.
+            monitor = sample is not None and unit in MONITORS
             if monitor and unit == 'kan133-monitor.service':
                 members, children = self._monitor_members(members)
                 # The remaining parent still needs normal root authentication
