@@ -43,7 +43,7 @@ import panel_preparation
 BACKEND_SHA256 = 'cb444f926aff132d827710b564d2a2f68bd839553c39f57cf34e088cb70b37da'
 PANEL_IMAGE = 'sha256:90e71e7093ced541339ad72793e9855561d6ea1c6e5ef4f1cb68ba140cce26a6'
 PANEL_CONTAINER = '995e91e70dae1ec9164e5771dc5ecb3773573aae4afcada2bb1aaa926d4bc16a'
-CUSTOM_SHA256 = 'd3ee6114728af9a3552f688f84cad8d2add8c9a60cf833fc1c6043856458f449'
+
 MAIN = Path('/etc/easypanel/traefik/config/main.yaml')
 CUSTOM = MAIN.with_name('custom.yaml')
 ALIAS = 'clica-qa_evolution-qa_evolution'
@@ -220,6 +220,8 @@ class ExternalCheck:
     def __init__(self, docker, runtime, api, *, admin_address, default_hostname, loaded_config=None):
         self.docker, self.runtime, self.api = docker, runtime, api
         self.guards = panel_access.access_guards(admin_address, default_hostname)
+        # Pin the exact EasyPanel serialization of the approved policy, never the observed file.
+        self.guard_sha256 = hashlib.sha256(json.dumps(self.guards).encode('utf8')).hexdigest()
         require(loaded_config is None or callable(loaded_config), 'loaded-reader-invalid')
         self.loaded_config = loaded_config
 
@@ -261,7 +263,7 @@ class ExternalCheck:
         main = self.runtime.trusted_bytes(MAIN)
         custom = self.runtime.trusted_bytes(CUSTOM)
         require(type(custom) is bytes and 0 < len(custom) <= LIMIT
-                and hashlib.sha256(custom).hexdigest() == CUSTOM_SHA256, 'access-guard-pin')
+                and hashlib.sha256(custom).hexdigest() == self.guard_sha256, 'access-guard-pin')
         doc = decode(custom)
         expected = self.guards['http']['routers']
         routers = doc['http']['routers']

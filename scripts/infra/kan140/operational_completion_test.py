@@ -34,7 +34,7 @@ class CompletionTests(unittest.TestCase):
         self.addCleanup(self.baseline.stop)
         self.reads = {}
         self.completion = c.Completion(self.docker, self.runtime, self.api, self.read,
-                                      owner=self.owner, source_sha256=m.sha(self.source.encode()),
+                                      owner=self.owner, source_sha256=m.sha(self.source.encode()), guard_sha256=m.sha(b'guards'),
                                       deadline_check=lambda: True, exists=lambda path: False)
         self.fixed = patch.object(self.completion, '_fixed')
         self.fixed.start()
@@ -141,8 +141,11 @@ class CompletionTests(unittest.TestCase):
         self.reads = {str(self.runtime.ROOT/'compose.json'): b'compose',
                       str(Path('/etc/easypanel/traefik/config/kan131-qa.yaml')): b'legacy',
                       str(Path('/etc/easypanel/traefik/config/custom.yaml')): b'guards'}
-        with patch.object(c, 'COMPOSE_SHA', m.sha(b'compose')), patch.object(c, 'LEGACY_SHA', m.sha(b'legacy')), patch.object(c, 'GUARDS_SHA', m.sha(b'guards')):
+        with patch.object(c, 'COMPOSE_SHA', m.sha(b'compose')), patch.object(c, 'LEGACY_SHA', m.sha(b'legacy')):
             self.completion._fixed()
+            with patch.dict(self.reads, {str(Path('/etc/easypanel/traefik/config/custom.yaml')): b'other'}):
+                with self.assertRaisesRegex(m.Rejected, 'fixed-source-drift'):
+                    self.completion._fixed()
             self.record['enabled'] = True
             with self.assertRaisesRegex(m.Rejected, 'fixture-not-disabled'):
                 self.completion._fixed()

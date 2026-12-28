@@ -224,7 +224,8 @@ class Environment:
         self.host_check = self.scheduling.bootstrap.check
         self.scheduling.bootstrap.check = self.bootstrap_check
         self.complete = completion.Completion(self.docker,runtime,api,self.evidence_bytes,
-            owner=self.scope.owner,source_sha256=manifest['panel_source_sha256'],deadline_check=self.boundary)
+            owner=self.scope.owner,source_sha256=manifest['panel_source_sha256'],deadline_check=self.boundary,
+            guard_sha256=manifest['files'][proxy.CUSTOM.as_posix()]['sha256'])
         self.exclusion,self.exercise = None,None
         self.require_preparation = True
         self.prepared = self.preparation = self.preparation_runtime = None
