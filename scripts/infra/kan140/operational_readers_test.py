@@ -108,6 +108,109 @@ class ReaderTests(unittest.TestCase):
             with self.subTest(case=bad), self.assertRaises(m.Rejected):
                 prove(**bad)
 
+    def prove_recover(self, *, pid=900, post_pid=901, sampled=1250000, state=None,
+                      start=None, done=None, second=None):
+        unit, timer = 'kan133-recover.service', 'kan133-recover.timer'
+        boot, invocation = '12345678-1234-1234-1234-123456789abc', 'b'*32
+        row = dict(Id=unit, Type='oneshot', LoadState='loaded', ActiveState='inactive',
+                   SubState='dead', Result='success', MainPID='0', ControlPID='0', ExecMainPID='900',
+                   Job='', ExecMainStatus='0', DropInPaths='', NeedDaemonReload='no', TriggeredBy=timer,
+                   FragmentPath='/etc/systemd/system/'+unit, InvocationID=invocation,
+                   ExecMainStartTimestampMonotonic='1000000', ExecMainExitTimestampMonotonic='1200000')
+        properties = r.APP_COMPLETION_PROPERTIES
+        if post_pid is not None:
+            properties += ',ExecStartPost,InactiveEnterTimestampMonotonic'
+            row.update(ExecStartPost=self.recover_post, InactiveEnterTimestampMonotonic='1300000')
+        row.update(state or {})
+        begin = dict(JOB_ID='42', INVOCATION_ID=invocation, _BOOT_ID=boot.replace('-', ''),
+                     __MONOTONIC_TIMESTAMP='1001439', __REALTIME_TIMESTAMP='3001439',
+                     MESSAGE_ID='7d4958e842da4a758f6c1cdc7b36dcc5')
+        end = dict(begin, __MONOTONIC_TIMESTAMP='1400000', JOB_RESULT='done',
+                   MESSAGE_ID='39f53479d3a045ac8e11786248231fbf')
+        begin.update(start or {})
+        end.update(done or {})
+
+        def show(values):
+            return '\n'.join(k+'='+v for k, v in values.items()).encode()
+
+        responses = [show(row), (json.dumps(begin)+'\n'+json.dumps(end)).encode(),
+                     json.dumps([dict(unit=timer, activates=unit, last=3000000)]).encode(),
+                     show({**row, **(second or {})})]
+        with patch.object(self.reader, 'boundary'), patch.object(r.time, 'monotonic_ns', return_value=1500000000), \
+                patch.object(r.subprocess, 'check_output', side_effect=responses) as read:
+            result = self.reader.completed_app(unit, '42', pid, boot, sampled, post_pid=post_pid)
+        first, journal, timers, last = read.call_args_list
+        self.assertEqual(first.args[0][4:], ['show', unit, '--property='+properties, '--all'])
+        self.assertEqual(last, first)
+        self.assertIn('UNIT='+unit, journal.args[0])
+        self.assertEqual(timers.args[0][4:], ['list-timers', '--output=json', timer])
+        return result
+
+    recover_post = ('{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 /opt/clicaepede/kan133/restore-recover.py ; '
+                    'ignore_errors=no ; start_time=[Wed 2026-05-20 12:00:00 -03] ; '
+                    'stop_time=[Wed 2026-05-20 12:00:00 -03] ; pid=901 ; code=exited ; status=0 }')
+
+    def test_recover_post_extends_completion_only_with_observed_post_pid(self):
+        for pid in (900, None):
+            self.assertIs(self.prove_recover(pid=pid), True)
+        self.assertIs(self.prove_recover(sampled=1300000), True)
+        self.assertIs(self.prove_recover(post_pid=None, sampled=1200000), True)
+        with self.assertRaisesRegex(m.Rejected, 'app-completion-window'):
+            self.prove_recover(post_pid=None)
+
+    def test_recover_post_scope_rejects_before_spawn(self):
+        boot = '12345678-1234-1234-1234-123456789abc'
+        with patch.object(self.reader, 'boundary'), patch.object(r.subprocess, 'check_output') as read:
+            for unit, pid in [('kan135-monitor.service', 901)] + [
+                    ('kan133-recover.service', value) for value in (True, -1, 0, 1, '901', 4194305)]:
+                with self.subTest(unit=unit, pid=pid), self.assertRaisesRegex(m.Rejected, 'app-completion-scope'):
+                    self.reader.completed_app(unit, '42', 900, boot, 1250000, post_pid=pid)
+            read.assert_not_called()
+
+    def test_recover_post_requires_distinct_matching_pid_and_exact_successful_command(self):
+        with self.assertRaisesRegex(m.Rejected, 'app-completion-state'):
+            self.prove_recover(pid=902)
+        with self.assertRaisesRegex(m.Rejected, 'app-completion-post'):
+            self.prove_recover(post_pid=902)
+        with self.assertRaisesRegex(m.Rejected, 'app-completion-post'):
+            self.prove_recover(pid=None, state=dict(ExecMainPID='901'))
+        for old, new in [('pid=901', 'pid=0901'), ('status=0', 'status=1'), ('code=exited', 'code=killed'),
+                         ('ignore_errors=no', 'ignore_errors=yes'), ('restore-recover.py', 'backup.py'),
+                         ('restore-recover.py', 'restore-recover.py --extra'), ('path=/usr', 'path=/tmp'),
+                         ('start_time=[Wed', 'start_time=[Bad'), ('stop_time=[Wed', 'stop_time=[Bad'),
+                         ('12:00:00', '24:00:00'), ('-03', 'UTC')]:
+            with self.subTest(new=new), self.assertRaisesRegex(m.Rejected, 'app-completion-post'):
+                self.prove_recover(state=dict(ExecStartPost=self.recover_post.replace(old, new)))
+
+    def test_recover_post_binds_window_and_invocation_to_journal(self):
+        for stamp in ('', '0', '01300000', '1199999', '1200000', '1400000', '1400001', '1500001'):
+            with self.subTest(stamp=stamp), self.assertRaises(m.Rejected):
+                self.prove_recover(state=dict(InactiveEnterTimestampMonotonic=stamp))
+        for changes in (dict(sampled=1300001), dict(state=dict(ExecMainStatus='1')),
+                        dict(state=dict(InvocationID='0'*32)), dict(state=dict(InvocationID='a'*32)),
+                        dict(start=dict(__MONOTONIC_TIMESTAMP='1200001')),
+                        dict(done=dict(__MONOTONIC_TIMESTAMP='1500001')),
+                        dict(done=dict(INVOCATION_ID='a'*32)), dict(done=dict(JOB_RESULT='failed'))):
+            with self.subTest(changes=changes), self.assertRaises(m.Rejected):
+                self.prove_recover(**changes)
+
+    def test_recover_post_second_show_must_match(self):
+        for change in (dict(ExecStartPost=self.recover_post.replace('pid=901', 'pid=902')),
+                       dict(InactiveEnterTimestampMonotonic='1300001'), dict(InvocationID='a'*32)):
+            with self.subTest(change=change), self.assertRaisesRegex(m.Rejected, 'app-completion-drift'):
+                self.prove_recover(second=change)
+
+    def test_recover_source_requires_pinned_hash_even_for_stable_reads(self):
+        path = '/opt/clicaepede/kan133/restore-recover.py'
+        data = b'# fixture\n'
+        self.reader.manifest['files'] = {path: dict(sha256=m.sha(data), modes=[0o644])}
+        with patch.object(self.reader, 'boundary'), patch.object(r.unit_files, '_observe') as observe:
+            observe.return_value = (data, 0, 0, 0o644)
+            self.assertEqual(self.reader.source(path, 4096).data, data)
+            observe.return_value = (data+b'# changed\n', 0, 0, 0o644)
+            with self.assertRaisesRegex(m.Rejected, 'reader-source-drift'):
+                self.reader.source(path, 4096)
+
     def test_collection_binds_same_job_invocation_boot_and_timer(self):
         start = dict(JOB_ID='42', INVOCATION_ID='a'*32, _BOOT_ID='b'*32,
                      MESSAGE_ID='7d4958e842da4a758f6c1cdc7b36dcc5',
@@ -300,6 +403,16 @@ class ReaderTests(unittest.TestCase):
                     patch.object(self.reader, 'helper'):
                 with self.assertRaisesRegex(m.Rejected, 'unclassified-application-writer'):
                     self.reader.actors((helper, writer), rows, pins)
+
+    def test_external_restore_recover_rejects(self):
+        pins, rows, helper = self.actor_fixture()
+        writer = r.h.Process(90, '200', ('/usr/bin/python3', '/opt/clicaepede/kan133/restore-recover.py'),
+                             '/usr/bin/python3', '/system.slice/foreign.service')
+        with patch.object(self.reader, 'boundary'), patch.object(self.reader, 'helper'):
+            for script in (writer.argv[1], './restore-recover.py', 'restore-recover.py'):
+                proc = replace(writer, argv=(writer.argv[0], script))
+                with self.assertRaisesRegex(m.Rejected, 'unclassified-application-writer'):
+                    self.reader.actors((helper, proc), rows, pins)
 
     def test_shell_with_unclassified_application_command_also_rejects(self):
         pins, rows, helper = self.actor_fixture()

@@ -415,7 +415,7 @@ class MonitorChildTests(unittest.TestCase):
     status = b'Name:\tdocker\nUid:\t0\t0\t0\t0\n'
     binary = b'synthetic docker executable'
 
-    def capture(self, *, status=status, parent=900):
+    def capture(self, *, status=status, parent=900, systemd_root=False):
         path = Path('/proc/902')
         group = '0::/system.slice/kan133-monitor.service\n'
         image = io.BytesIO(self.binary)
@@ -427,14 +427,22 @@ class MonitorChildTests(unittest.TestCase):
         with patch.object(Path, 'open', autospec=True, return_value=image) as opened, \
                 patch.object(Path, 'stat', return_value=info), \
                 patch.object(h.os, 'fstat', return_value=info):
-            result = h._monitor_child(path, files.__getitem__, b'902 (docker) S 900 0',
-                                      ('docker', 'service', 'ls'), group)
+            before = b'902 (docker) S 1 0' if systemd_root else b'902 (docker) S 900 0'
+            result = h._monitor_child(path, files.__getitem__, before,
+                                      ('docker', 'service', 'ls'), group, systemd_root=systemd_root)
         opened.assert_called_once_with(path / 'exe', 'rb')
         self.assertTrue(image.closed)
         return result
 
     def test_captures_second_stat_parent_and_binary_digest(self):
         self.assertEqual(self.capture(), (b'902 (docker) R 900 0', (900, m.sha(self.binary))))
+
+    def test_recovery_requires_systemd_parent_and_root_identity(self):
+        self.assertEqual(self.capture(parent=1, systemd_root=True)[1], (1, m.sha(self.binary)))
+        with self.assertRaises(m.Rejected):
+            self.capture(parent=900, systemd_root=True)
+        with self.assertRaises(m.Rejected):
+            self.capture(parent=1, systemd_root=True, status=b'Uid: 0 1000 0 0')
 
     def test_each_uid_must_be_root(self):
         for index in range(4):

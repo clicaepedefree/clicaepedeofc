@@ -118,6 +118,7 @@ class SyntheticWorld:
         self.binaries = {'/usr/bin/python3': fx.binary,
             '/usr/bin/dash': x.BinaryIdentity('/usr/bin/dash', '8'*64, 0, 0, 0o755),
             r.APT_HELPER: x.BinaryIdentity(r.APT_HELPER, '9'*64, 0, 0, 0o755)}
+        fx.files[r.APP+'restore-recover.py'] = TrustedFile(b'synthetic recovery post', 0, 0, 0o600)
         for unit, profiles in r.PROFILES.items():
             paths = [self.fragment(unit)] + [script for _, _, script in profiles if script]
             for path in paths:
@@ -419,6 +420,76 @@ class SchedulingIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(m.Rejected, 'manual-reconcile'):
             world.f.exercise.run()
         self.assertEqual(before, (world.f.commands, world.f.events))
+
+    def test_recovery_post_requires_exact_control_pid_after_sixth_start(self):
+        unit = 'kan133-recover.service'
+        for fault in ('late', 'visible', 'main', 'foreign', 'replaced', 'unproven', 'wrong-unit',
+                      'uid', 'sha', 'parent', 'pinned', 'pin-drift', 'transition', 'new-job'):
+            with self.subTest(fault=fault):
+                world = SyntheticWorld()
+                f, check = world.f, world.scheduling.check
+                f.original_timers = tuple(replace(s, active=True) for s in f.original_timers)
+                f.harness.timers.states = f.original_timers
+                target = 'kan135-retry.service' if fault == 'wrong-unit' else unit
+                state = world.state(target)
+                original = check.bindings.host_inventory
+                proof = check.completed_app = Mock(return_value=fault != 'unproven')
+                frames = []
+
+                def inventory():
+                    if f.lock.held() and ('start', 'kan135-retry.timer') in f.commands:
+                        frames.append(tuple(f.commands))
+                        if len(frames) == 1:
+                            state.update(ActiveState='activating', SubState='start-post',
+                                         MainPID='0', ControlPID='903', Job='57')
+                            if fault in ('main', 'transition', 'new-job'):
+                                argv, binary, _ = r.PROFILES[unit][0]
+                                pin = world.binaries[binary]
+                                world.images[902] = r.ProcessImage(902, '1902', 1, argv, pin.target,
+                                    pin.sha256, 0, '0::/system.slice/'+unit)
+                                if fault != 'main':
+                                    state.update(SubState='start', MainPID='902', ControlPID='0')
+                                    def transition(proc):
+                                        state.update(SubState='start-post', MainPID='0', ControlPID='903',
+                                                     Job='58' if fault == 'new-job' else '57')
+                                        return world.image(proc)
+                                    world.scheduling.classifier.image = transition
+                            if fault in ('visible', 'foreign', 'uid', 'sha', 'parent', 'pinned', 'pin-drift'):
+                                pin = world.binaries['/usr/bin/python3']
+                                script = 'other.py' if fault == 'foreign' else 'restore-recover.py'
+                                world.images[903] = r.ProcessImage(903, '1903', 2 if fault == 'parent' else 1,
+                                    ('/usr/bin/python3', r.APP+script), pin.target,
+                                    'f'*64 if fault == 'sha' else pin.sha256,
+                                    1 if fault == 'uid' else 0, '0::/system.slice/'+unit)
+                                if fault in ('pinned', 'pin-drift'):
+                                    frame = original()
+                                    digest = pin.sha256 if fault == 'pinned' else 'f'*64
+                                    frame['processes'] = tuple(replace(p, recovery_sha256=digest)
+                                        if p.pid == 903 else p for p in frame['processes'])
+                                    world.snapshot = frame['processes']
+                                    return frame
+                        elif len(frames) == 2:
+                            world.images.pop(902, None)
+                            world.images.pop(903, None)
+                            if fault == 'replaced':
+                                state['ControlPID'] = '904'
+                            else:
+                                state.update(ActiveState='inactive', SubState='dead', ControlPID='0', Job='0')
+                    return original()
+
+                check.bindings = replace(check.bindings, host_inventory=inventory)
+                if fault in ('late', 'visible', 'main', 'pinned', 'transition'):
+                    self.completed(world)
+                    self.assertEqual(frames[0], frames[1])
+                    main = 902 if fault in ('main', 'transition') else None
+                    self.assertEqual(proof.call_args.args[:4], (unit, '57', main, world.boot))
+                    self.assertEqual(proof.call_args.args[5], 903)
+                    proof.assert_called_once()
+                else:
+                    with self.assertRaises(m.Rejected):
+                        world.run()
+                    self.assertEqual(f.release_journal.value['start_intent'], 'kan135-retry.timer')
+                self.assertEqual(f.commands.count(('start', 'kan135-retry.timer')), 1)
 
     def test_release_checkpoint_requires_proven_monitor_exit_before_confirmation(self):
         for fault in (None, 901, 'permission', 'argv', 'path', 'both'):

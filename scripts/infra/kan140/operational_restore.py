@@ -230,6 +230,50 @@ class Classifier:
             root_ids = {int(state[name]) for name in ('MainPID','ControlPID') if state[name] != '0'}
             queued = state['Job'] not in ('','0')
             observed = observed_jobs.get(unit)
+            recovery = sample is not None and unit == 'kan133-recover.service'
+            if (recovery and active == ('activating', 'start') and queued
+                    and state['ControlPID'] == '0' and int(state['MainPID']) > 1):
+                main = int(state['MainPID'])
+                m.require(sample.seen.setdefault(unit, main) == main and unit not in sample.post_pids,
+                          'restore-recovery-main-replaced')
+            # ExecStartPost is a separate process, not a replacement MainPID.
+            # Discard this frame; only the next idle frame plus terminal proof
+            # of this exact control PID may confirm the timer.
+            if recovery and active == ('activating', 'start-post'):
+                control = int(state['ControlPID'])
+                script = APP + 'restore-recover.py'
+                m.require(queued and state['MainPID'] == '0' and control > 1
+                          and unit not in sample.post_pids and len(members) <= 1
+                          and (control not in by_pid or by_pid[control] in members),
+                          'restore-recovery-post')
+                self._file(script)
+                main = sample.seen.get(unit)
+                if members:
+                    proc = members[0]
+                    pin = self.manifest['binaries']['/usr/bin/python3']
+                    if proc.pid != control:
+                        # The inventory may still show the main process from
+                        # before systemd launched the post action.
+                        self._profile(unit, proc)
+                        m.require(main in (None, proc.pid), 'restore-recovery-main-replaced')
+                        main = proc.pid
+                    else:
+                        m.require(proc.argv == ('/usr/bin/python3', script), 'restore-recovery-post-command')
+                    m.require(proc.exe == pin['target'] and pin['uid'] == pin['gid'] == 0
+                              and pin['mode'] in (0o700, 0o755) and m.hex_pin(pin['sha256'])
+                              and proc.cgroup.splitlines() == ['0::/system.slice/'+unit],
+                              'restore-recovery-post-command')
+                    if proc.recovery_sha256 is None:
+                        image = self._image(proc)
+                        m.require(image.ppid == 1 and image.uid == 0 and image.sha256 == pin['sha256'],
+                                  'restore-recovery-image')
+                    else:
+                        m.require(proc.recovery_sha256 == pin['sha256'], 'restore-recovery-image')
+                sample.post_pids[unit] = control
+                pending.append((unit, main))
+                admitted.extend(members)
+                drift, entered_only = True, False
+                continue
             # A released timer can dispatch during its own journal confirmation,
             # before host restoration. Both checkpoints require the same PID proof.
             monitor = sample is not None and unit in MONITORS
@@ -289,7 +333,16 @@ class Classifier:
                       'restore-job-root-missing')
             m.require(root_ids or queued and not members, 'restore-unattributed-members')
             try:
-                images = {proc.pid:self._image(proc) for proc in members}
+                images = {}
+                for proc in members:
+                    if (recovery and proc.recovery_sha256 is not None and proc.pid in root_ids
+                            and proc.argv == PROFILES[unit][0][0]):
+                        # The snapshot authenticated all UIDs and PPID while
+                        # the executable was open. The process can exit here.
+                        images[proc.pid] = ProcessImage(proc.pid, proc.start, 1, proc.argv,
+                            proc.exe, proc.recovery_sha256, 0, proc.cgroup)
+                    else:
+                        images[proc.pid] = self._image(proc)
             except FileNotFoundError as exc:
                 # Only a singleton systemd MainPID can be reconciled by the
                 # exact oneshot completion. Never infer a child's identity.
@@ -327,6 +380,19 @@ class Classifier:
             after = self._state(unit)
             if sample is not None:
                 sample.observe(unit, after['Job'])
+                if (recovery and active == ('activating', 'start') and queued
+                        and (after['ActiveState'], after['SubState']) == ('activating', 'start-post')):
+                    control = int(after['ControlPID'])
+                    m.require(after['Job'] == state['Job'] and after['MainPID'] == '0'
+                              and control > 1 and control not in by_pid and unit not in sample.post_pids
+                              and len(members) == 1 and sample.seen.get(unit) == members[0].pid,
+                              'restore-recovery-transition')
+                    self._file(APP+'restore-recover.py')
+                    sample.post_pids[unit] = control
+                    pending.append((unit, members[0].pid))
+                    admitted.extend(members)
+                    drift, entered_only = True, False
+                    continue
                 if (not members and not root_ids and queued and after['Job'] in (state['Job'], '', '0')
                         and (after['ActiveState'], after['SubState']) in BUSY
                         and after['ControlPID'] == '0' and int(after['MainPID']) > 1

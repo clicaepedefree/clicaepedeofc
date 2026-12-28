@@ -29,6 +29,14 @@ from maintenance_timers import TrustedFile
 STATE_PROPERTIES = 'Id,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,SubState,MainPID,ControlPID,Job'
 APP_COMPLETION_PROPERTIES = (STATE_PROPERTIES + ',Type,Result,ExecMainStatus,ExecMainPID,'
     'ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic,InvocationID,TriggeredBy')
+RECOVER_UNIT = 'kan133-recover.service'
+RECOVER_POST_PROPERTIES = APP_COMPLETION_PROPERTIES + ',ExecStartPost,InactiveEnterTimestampMonotonic'
+POST_TIME = (r'\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]) '
+             r'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] -03\]')
+RECOVER_POST = re.compile(
+    r'\{ path=/usr/bin/python3 ; argv\[\]=/usr/bin/python3 /opt/clicaepede/kan133/restore-recover\.py ; '
+    rf'ignore_errors=no ; start_time={POST_TIME} ; stop_time={POST_TIME} ; '
+    r'pid=([1-9][0-9]{0,9}) ; code=exited ; status=0 \}')
 APP_UNITS = tuple(timer[:-6]+'.service' for timer in m.TIMERS)
 RESTORE_UNITS = APP_UNITS + ('apt-daily.service','apt-daily-upgrade.service')
 
@@ -212,12 +220,13 @@ class Readers:
 
     def _show(self, unit, properties):
         allowed = set(self.manifest['idle_boundary']['job_units']) | set(self.manifest['worker_units']) | set(RESTORE_UNITS)
-        m.require(unit in allowed and (properties == APP_COMPLETION_PROPERTIES and unit in APP_UNITS
-            or properties in ('Job',
+        completion = (properties == APP_COMPLETION_PROPERTIES and unit in APP_UNITS
+                      or properties == RECOVER_POST_PROPERTIES and unit == RECOVER_UNIT)
+        m.require(unit in allowed and (completion or properties in ('Job',
             'ActiveState,SubState,MainPID,Job,Result,ExecMainStatus,NeedDaemonReload', STATE_PROPERTIES)), 'show-scope')
         raw = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager',
             '--no-ask-password', 'show', unit, '--property=' + properties,
-            *(['--all'] if properties == APP_COMPLETION_PROPERTIES else [])],
+            *(['--all'] if completion else [])],
             timeout=5, stderr=subprocess.DEVNULL)
         m.require(len(raw) <= 16384, 'show-size')
         result = {}
@@ -361,21 +370,24 @@ class Readers:
     def _collection_job(self, job, boot, ended):
         self._completed_job('sysstat-collect.service', 'sysstat-collect.timer', job, boot, ended)
 
-    def completed_app(self, unit, job, pid, boot, started_us):
+    def completed_app(self, unit, job, pid, boot, started_us, post_pid=None):
         """Prove a just-exited oneshot, never authorize a live process."""
         self.boundary()
         m.require(type(unit) is str and unit in APP_UNITS and type(job) is str
                   and re.fullmatch('[1-9][0-9]{0,9}', job)
                   and (pid is None or type(pid) is int and pid > 1)
+                  and (post_pid is None or unit == RECOVER_UNIT and type(post_pid) is int
+                       and 1 < post_pid <= 4194304)
                   and type(boot) is str and re.fullmatch('[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot)
                   and type(started_us) is int and started_us > 0, 'app-completion-scope')
         timer = unit[:-8] + '.timer'
-        row = self._show(unit, APP_COMPLETION_PROPERTIES)
+        properties = APP_COMPLETION_PROPERTIES if post_pid is None else RECOVER_POST_PROPERTIES
+        row = self._show(unit, properties)
         expected = dict(Id=unit, Type='oneshot', LoadState='loaded', ActiveState='inactive',
             SubState='dead', Result='success', MainPID='0', ControlPID='0',
             ExecMainStatus='0', DropInPaths='', NeedDaemonReload='no', TriggeredBy=timer,
             FragmentPath='/etc/systemd/system/'+unit)
-        m.require(type(row) is dict and set(row) == set(APP_COMPLETION_PROPERTIES.split(','))
+        m.require(type(row) is dict and set(row) == set(properties.split(','))
                   and all(row.get(k) == v for k, v in expected.items()) and row['Job'] in ('', '0')
                   and type(row['ExecMainPID']) is str and re.fullmatch('[1-9][0-9]{0,9}', row['ExecMainPID'])
                   and 1 < int(row['ExecMainPID']) <= 4194304
@@ -386,17 +398,29 @@ class Readers:
                   and row['InvocationID'] != '0'*32, 'app-completion-state')
         began = int(row['ExecMainStartTimestampMonotonic'])
         ended = int(row['ExecMainExitTimestampMonotonic'])
-        m.require(0 < began <= ended <= time.monotonic_ns()//1000 and started_us <= ended,
+        # During start-post the main process may already have exited.
+        inactive = None
+        if post_pid is not None:
+            post = row['ExecStartPost']
+            match = RECOVER_POST.fullmatch(post) if type(post) is str else None
+            stamp = row['InactiveEnterTimestampMonotonic']
+            m.require(match and match[1] == str(post_pid) and match[1] != row['ExecMainPID']
+                      and type(stamp) is str and re.fullmatch('[1-9][0-9]{0,19}', stamp),
+                      'app-completion-post')
+            inactive = int(stamp)
+            m.require(ended < inactive, 'app-completion-post-window')
+        finished = ended if inactive is None else inactive
+        m.require(0 < began <= ended and started_us <= finished <= time.monotonic_ns()//1000,
                   'app-completion-window')
         try:
-            self._completed_job(unit, timer, job, boot, ended, row['InvocationID'])
+            self._completed_job(unit, timer, job, boot, ended, row['InvocationID'], inactive)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise m.Rejected('app-completion-malformed') from None
-        m.require(self._show(unit, APP_COMPLETION_PROPERTIES) == row, 'app-completion-drift')
+        m.require(self._show(unit, properties) == row, 'app-completion-drift')
         self.boundary()
         return True
 
-    def _completed_job(self, unit, timer, job, boot, ended, expected_invocation=None):
+    def _completed_job(self, unit, timer, job, boot, ended, expected_invocation=None, inactive=None):
         # Query the latest pair, not a filtered historical match: a different
         # invocation between list-jobs and proof must invalidate the sample.
         raw = subprocess.check_output(['/usr/bin/journalctl', '-b', '_PID=1',
@@ -409,6 +433,7 @@ class Readers:
         if expected_invocation is not None:
             m.require(invocation == expected_invocation
                       and 0 < int(start['__MONOTONIC_TIMESTAMP']) <= ended
+                      and (inactive is None or inactive < int(done['__MONOTONIC_TIMESTAMP']))
                       and int(done['__MONOTONIC_TIMESTAMP']) <= time.monotonic_ns()//1000,
                       'app-completion-invocation')
         m.require(type(invocation) is str and re.fullmatch('[0-9a-f]{32}', invocation)
@@ -555,6 +580,7 @@ class Readers:
         self.helper(listener[0])
         cron_pid = states['cron.service'].get('MainPID')
         application_scripts = ('/opt/clicaepede/kan133/backup.py',
+            'restore-recover.py',
             '/opt/clicaepede/kan133/monitor.py', '/opt/clicaepede/kan133/retention.py',
             '/opt/clicaepede/kan135/scheduler.py')
         for proc in processes:
