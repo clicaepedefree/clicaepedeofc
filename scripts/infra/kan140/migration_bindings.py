@@ -16,7 +16,23 @@ import public_exchange
 import rollback_freshness
 
 
-def bind(*, api, engine, backup, runtime, docker, fixture, stage, transfer,
+def bind(**kwargs):
+    return _build(**kwargs)[0]
+
+
+def bind_rehearsal(*, lock, policy_sha256, route_sha256, instance_ids_sha256, **kwargs):
+    """Caller supplies the pre-cut instance pin and handles two independent challenges."""
+    from roundtrip_supervisor import Supervisor
+    m.require(m.hex_pin(instance_ids_sha256), 'roundtrip-instance-pin')
+    operator, proofs = _build(**kwargs)
+    exchange = public_exchange.PublicExchange(kwargs['read_fd'], kwargs['write_fd'],
+                                              deadline=kwargs['deadline'])
+    return Supervisor(operator, lock=lock, owner=kwargs['owner'], policy_sha256=policy_sha256,
+                      route_sha256=route_sha256, deadline=kwargs['deadline'],
+                      verify_public_return=partial(proofs.public_return, exchange, instance_ids_sha256))
+
+
+def _build(*, api, engine, backup, runtime, docker, fixture, stage, transfer,
          gates, fence, domain_id, owner, admin_address, default_hostname,
          guard_pin, pristine_files, read_fd, write_fd, deadline):
     m.require(m.hex_pin(owner, 32) and callable(fence) and fence() is True,
@@ -46,4 +62,4 @@ def bind(*, api, engine, backup, runtime, docker, fixture, stage, transfer,
 
     return migration_operator.MigrationOperator(coordinator=coordinator, routing=routing,
         before_deploy=proofs.before_deploy, native_preproof=proofs.native_preproof,
-        public_postproof=verify_publication, managed_quiesced=proofs.managed_quiesced)
+        public_postproof=verify_publication, managed_quiesced=proofs.managed_quiesced), proofs

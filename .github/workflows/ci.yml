@@ -9,6 +9,26 @@ on:
       - main
 
 jobs:
+  route-roundtrip:
+    name: Reversao HTTP e HTTPS com Traefik
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Ensaiar troca e retorno isolados
+        env:
+          KAN140_ROUTE_ROUNDTRIP_NATIVE: 'true'
+        run: |
+          docker pull docker.io/library/traefik:3.7.13@sha256:3429c14149401de2ac82fc72ddc6a92642332b90deb3012301ff211b9d2d0f18
+          docker pull docker.io/library/python:3.13-alpine3.22@sha256:7f7ee17311e0273954ffe76a7b84a2d8c8ecf16f9992e780e4d46c86175df431
+          cd scripts/infra/kan140
+          python3 -B -c "import route_roundtrip_native as r; assert r.enabled()"
+          python3 -B -m unittest route_roundtrip_native_test -v
+
   infra-qa:
     name: Backup e recuperacao QA
     runs-on: ubuntu-latest

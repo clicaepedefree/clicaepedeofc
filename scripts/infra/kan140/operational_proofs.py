@@ -170,8 +170,7 @@ class LiveProofs:
         self._guard()
         return items
 
-    def _native(self, items):
-        evo = items['evolution']['Id']
+    def _direct(self, evo):
         require(self.c.quiet_check(evo) is True, 'provider-not-silent')
         raw = self.docker.run('exec', evo, 'node', '-e', DIRECT).stdout
         try:
@@ -185,6 +184,11 @@ class LiveProofs:
                 type(row['instance_count']) is int and 0 <= row['instance_count'] <= 10000 and
                 type(row['instance_ids_sha256']) is str and
                 re.fullmatch('[a-f0-9]{64}', row['instance_ids_sha256']), 'direct-api-proof')
+        return row
+
+    def _native(self, items):
+        evo = items['evolution']['Id']
+        row = self._direct(evo)
         proof = migration_contract.observe(self.docker, items['postgres']['Id'], evo,
                                            pristine_files=self.pristine)
         require(proof.get('status') == 'pass' and proof.get('image_origin_verified') is True,
@@ -216,6 +220,37 @@ class LiveProofs:
                        'instance_ids_sha256': ids_hash, 'denied_count': 4}, redirect=True)
         require(self._native(items) == (identity, ids_hash), 'public-backend-drift')
         self._unchanged(items)
+        return True
+
+    def public_return(self, exchange, expected_ids, expected_writer):
+        """A new challenge against the recovered writer, never the Compose receipt."""
+        def snapshot():
+            self._guard()
+            self._controller(False)
+            records = self.c.state['rollback_services']
+            require(self.c.rollback_healthy(records, check_quiet=True) is True,
+                    'return-not-healthy')
+            sid = records['evolution']['service_id']
+            writers = [i for i in self.c.engine.inventory()
+                       if i['State']['Running'] and not i['State']['Restarting']
+                       and i['Config']['Labels'].get('com.docker.swarm.service.id') == sid]
+            require(len(writers) == 1, 'return-writer-count')
+            evo = writers[0]['Id']
+            require(evo == expected_writer, 'return-writer-drift')
+            row = self._direct(evo)
+            require(row['instance_count'] == 1 and row['instance_ids_sha256'] == expected_ids,
+                    'return-instance-drift')
+            require(self.r.proxy_cleanup(self.r.domain) is True, 'return-proxy-drift')
+            return evo
+
+        evo = snapshot()
+        host, domain = panel.HOSTNAME, self.r.domain['id']
+        self._collect(lambda: exchange.verify_public(host, domain, evo, expected_ids),
+                      dict(host=host, domain_id=domain, evolution_id=evo, missing_status=401,
+                           invalid_status=401, valid_status=200, tls_valid=True,
+                           backend_attributed=True, instance_ids_sha256=expected_ids,
+                           denied_count=4), redirect=True)
+        require(snapshot() == evo, 'return-writer-drift')
         return True
 
     def managed_quiesced(self):

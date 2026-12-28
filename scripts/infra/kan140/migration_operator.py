@@ -77,29 +77,70 @@ class MigrationOperator:
                 'routing-rollback-unproven')
         return True
 
+    def _check_route(self, expected_route_sha256):
+        self._ready()
+        require(type(expected_route_sha256) is str and
+                re.fullmatch(r'[a-f0-9]{64}', expected_route_sha256), 'route-sha256-required')
+
+    def _cut_locked(self, expected_route_sha256, before_return=None):
+        self._ready()
+        require(self.coordinator.gates() == REQUIRED_GATES, 'external-gates-unproven')
+        self.routing.begin(expected_route_sha256)
+        lifecycle = self.coordinator.cutover()
+        try:
+            self.routing.cutLegacy(self.native_preproof)
+            routing = self.routing.verifyNative(self.public_postproof)
+            if before_return is not None:
+                require(same(lifecycle, dict(runtime='compose', generation=2, routing_included=False))
+                        and same(routing, dict(phase='native-external-gate-passed', external_verified=True)),
+                        'roundtrip-compose-unproven')
+                before_return()
+        except BaseException as failure:
+            # Only contain writers while Compose is still the sole authority.
+            try:
+                self.coordinator.contain()
+            except BaseException as containment:
+                raise failure from containment
+            raise
+        return {'lifecycle': lifecycle, 'routing': routing}
+
     def cutover(self, expected_route_sha256):
         """One attempt; exceptions preserve journals and never trigger recovery."""
-        self._ready()
-        require(isinstance(expected_route_sha256, str) and
-                re.fullmatch(r'[a-f0-9]{64}', expected_route_sha256), 'route-sha256-required')
+        self._check_route(expected_route_sha256)
         with self.coordinator.operation_scope():
+            return self._cut_locked(expected_route_sha256)
+
+    def rehearse(self, expected_route_sha256, *, checkpoint, verify_return, maintenance_lock=None):
+        """Planned return, not error recovery. Caller owns exclusion and release."""
+        self._check_route(expected_route_sha256)
+        require(callable(checkpoint) and callable(verify_return), 'roundtrip-hooks')
+
+        def mark(stage):
             self._ready()
-            require(self.coordinator.gates() == REQUIRED_GATES, 'external-gates-unproven')
-            self.routing.begin(expected_route_sha256)
-            lifecycle = self.coordinator.cutover()
-            try:
-                self.routing.cutLegacy(self.native_preproof)
-                routing = self.routing.verifyNative(self.public_postproof)
-            except BaseException as failure:
-                # Coordinator handles its own failures. After publication, stop
-                # only validated managed writers under the same backup lock.
-                try:
-                    self.coordinator.contain()
-                except BaseException as containment:
-                    # Quiescence is unproven. Never retry or roll back here.
-                    raise failure from containment
-                raise
-            return {'lifecycle': lifecycle, 'routing': routing}
+            require(self.routing.fence() is True and self.coordinator.gates() == REQUIRED_GATES,
+                    'roundtrip-exclusion')
+            require(checkpoint(stage) is True, 'roundtrip-checkpoint')
+            self._ready()
+            require(self.routing.fence() is True and self.coordinator.gates() == REQUIRED_GATES,
+                    'roundtrip-exclusion')
+
+        def before_return():
+            mark('compose-verified')
+            mark('return-intent')
+
+        scope = (self.coordinator.operation_scope() if maintenance_lock is None
+                 else self.coordinator.maintenance_scope(maintenance_lock))
+        with scope:
+            mark('cutover-intent')
+            forward = self._cut_locked(expected_route_sha256, before_return)
+            # No exception path may retry or roll back an unknown authority.
+            restored = self.coordinator.recover()
+            require(same(restored, dict(runtime='swarm', generation=3, routing_included=False)),
+                    'roundtrip-swarm-unproven')
+            mark('return-published')
+            require(verify_return() is True, 'roundtrip-return-unproven')
+            mark('return-verified')
+            return {'forward': forward, 'restored': restored, 'return_verified': True}
 
     def recover(self):
         """Explicit data-aware recovery; routing runs at the pre-resume hook."""
