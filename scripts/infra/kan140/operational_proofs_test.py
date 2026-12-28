@@ -31,7 +31,7 @@ class ProofTests(unittest.TestCase):
                       'cutover_copy': self.copy}
         self.c = NS(_scope_owner=threading.current_thread(), clock=time.monotonic,
             end=time.monotonic() + 300, state=self.state, gates=Mock(return_value=p.lifecycle.REQUIRED_GATES),
-            validate_stage=Mock(), idle=Mock(), swarm_zero=Mock(return_value=True), quiescent=Mock(),
+            validate_stage=Mock(), quiet_check=Mock(return_value=True), idle=Mock(), swarm_zero=Mock(return_value=True), quiescent=Mock(),
             copy_proven=Mock(), source_freshness=Mock(side_effect=lambda rows, **kw: copy.deepcopy(rows)),
             verify_compose=Mock(return_value=True), validate_managed=Mock(), verify_rollback_targets=Mock())
         self.runtime = NS(ROOT=Path('/runtime'), VOLUMES={r: 'managed-' + r for r in self.items})
@@ -56,7 +56,7 @@ class ProofTests(unittest.TestCase):
             verify_create_domain_pin=Mock(side_effect=lambda pin: row(pin=pin, workloads_started=0)),
             verify_domain_backend=Mock(side_effect=lambda h, d, e: row(host=h, domain_id=d,
                 evolution_id=e, router_count=2, backend_count=1, alias_count=1, access_guard_count=4)))
-        self.public = NS(verify_public=Mock(side_effect=lambda h, d, e: row(host=h, domain_id=d,
+        self.public = NS(verify_public=Mock(side_effect=lambda h, d, e, digest: row(host=h, domain_id=d,
             evolution_id=e, missing_status=401, invalid_status=401, valid_status=200,
             redirect_status=308, tls_valid=True, backend_attributed=True,
             instance_ids_sha256='c' * 64, denied_count=4)))
@@ -123,6 +123,21 @@ class ProofTests(unittest.TestCase):
                 self.external.verify_domain_backend.side_effect = lambda *a: {**original(*a), **change}
                 with self.assertRaises(p.Rejected):
                     self.proofs.native_preproof()
+
+    def test_public_rechecks_silence_after_roundtrip(self):
+        self.c.quiet_check.side_effect = [True, False]
+        with self.assertRaisesRegex(p.Rejected, 'provider-not-silent'):
+            self.proofs.public_postproof()
+        self.public.verify_public.assert_called_once()
+
+    def test_public_rechecks_attribution_after_roundtrip(self):
+        original = self.public.verify_public.side_effect
+        def drift(*args):
+            self.direct['instance_ids_sha256'] = 'f' * 64
+            return original(*args)
+        self.public.verify_public.side_effect = drift
+        with self.assertRaisesRegex(p.Rejected, 'public-backend-drift'):
+            self.proofs.public_postproof()
 
     def test_public_negative_evidence(self):
         original = self.public.verify_public.side_effect

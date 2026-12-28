@@ -59,6 +59,9 @@ class OfflineCoordinator:
             self.mark('deploy')
             return {'runtime': 'compose', 'generation': 2, 'routing_included': False}
 
+    def contain(self):
+        self.mark('contain')
+
     def rollback(self, method):
         with self._locked():
             self.mark(method)
@@ -147,7 +150,7 @@ class MigrationOperatorOfflineTests(unittest.TestCase):
 
     def test_missing_dependency_fails_before_hooks_or_routing(self):
         cases = [('coordinator', name) for name in (
-            'operation_scope', 'cutover', 'recover', 'reconcile_partial', 'gates',
+            'operation_scope', 'cutover', 'contain', 'recover', 'reconcile_partial', 'gates',
             'workload_check', 'source_freshness', 'target_continuity')]
         cases += [('routing', name) for name in (
             'begin', 'registerNative', 'cutLegacy', 'verifyNative', 'rollbackRoutes',
@@ -243,9 +246,27 @@ class MigrationOperatorOfflineTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, '^' + step + '$'):
                     self.operator().cutover(SHA)
                 self.assertEqual(self.events.count(step), 1)
+                post_deploy = step in ('cutLegacy', 'verifyNative', 'proof-native_preproof',
+                                       'proof-public_postproof')
+                self.assertEqual(self.events.count('contain'), int(post_deploy))
+                if post_deploy:
+                    self.assertEqual(self.events[-2:], ['contain', 'lock-release'])
                 self.assertNotIn('recover', self.events)
                 self.assertNotIn('rollbackRoutes', self.events)
                 self.assertFalse(self.c.locked)
+
+    def test_interruption_survives_failed_containment(self):
+        from managed_lifecycle import Interrupted
+
+        def interrupt():
+            raise Interrupted()
+
+        self.proofs['public_postproof'] = interrupt
+        self.c.failure = 'contain'
+        with self.assertRaises(Interrupted) as caught:
+            self.operator().cutover(SHA)
+        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
+        self.assertEqual(self.events[-3:], ['verifyNative', 'contain', 'lock-release'])
 
     def test_rollback_result_requires_exact_types_fields_and_values(self):
         invalid = [None, True, {}, {**op.ROLLBACK_RESULT, 'old_restarted': 0},
@@ -436,16 +457,75 @@ class RealCompositionOfflineTests(unittest.TestCase):
         self.assertNotIn('rollback', h.copied)
         self.assertEqual(locks, ['acquire', 'release', 'acquire', 'release'])
 
+    def assert_contained(self, h):
+        self.assertEqual(h.files.read('managed'), {'schema': 1, 'generation': 2})
+        state = h.files.read('lifecycle.json')
+        self.assertEqual(state['data_authority'], 'managed-may-have-written')
+        self.assertNotIn('rollback_started', state)
+        self.assertNotIn('rollback', h.copied)
+        self.assertEqual(h.calls.count('stopComposeService'), 1)
+        self.assertFalse(h.enabled)
+        self.assertTrue(h.c.swarm_zero())
+        h.c.quiescent(set(h.runtime.VOLUMES.values()))
+
+    def test_actual_failed_removal_preserves_route_outcome_and_stops_writers(self):
+        import native_routing as nr
+
+        for when in ('before', 'after'):
+            with self.subTest(when=when):
+                h, api, store, locks, operator = self.setup_composition()
+                store.fail = ('route', when)
+                with self.assertRaisesRegex(OSError, 'injected'):
+                    operator.cutover(nr.digest(store.route))
+                self.assert_contained(h)
+                self.assertEqual(locks, ['acquire', 'release'])
+                self.assertEqual(api.calls, ['createDomain'])
+                self.assertEqual(store.writes.count('route'), int(when == 'after'))
+                record = nr.decode(store.record)
+                self.assertTrue(record['cut_intent'])
+                self.assertFalse(record['cut_verified'])
+                self.assertFalse(record['rollback_intent'])
+
+    def test_actual_source_drift_blocks_stop_without_losing_public_failure(self):
+        import native_routing as nr
+
+        h, api, store, locks, operator = self.setup_composition()
+
+        def drift():
+            h.source = {'unexpected': True}
+            return False
+
+        operator.public_postproof = drift
+        with self.assertRaisesRegex(nr.Rejected, 'external-native-gate-required') as caught:
+            operator.cutover(nr.digest(store.route))
+        self.assertEqual(str(caught.exception.__cause__), 'contain-source-drift')
+        self.assertNotIn('stopComposeService', h.calls)
+        self.assertEqual(h.files.read('managed')['generation'], 2)
+        self.assertEqual(h.files.read('lifecycle.json')['data_authority'], 'managed-may-have-written')
+        self.assertTrue(h.c.swarm_zero())
+        self.assertNotIn('rollback', h.copied)
+        self.assertEqual(api.calls, ['createDomain'])
+        self.assertEqual(locks, ['acquire', 'release'])
+
     def test_actual_failed_public_gate_does_not_automatically_recover(self):
         import native_routing as nr
 
         h, api, store, locks, operator = self.setup_composition(post_result=False)
+        public = operator.public_postproof
+
+        def write_before_proof():
+            h.data = 'latest-managed-data'
+            return public()
+
+        operator.public_postproof = write_before_proof
         with self.assertRaisesRegex(nr.Rejected, 'external-native-gate-required'):
             operator.cutover(nr.digest(store.route))
         self.assertEqual(api.calls, ['createDomain'])
         self.assertFalse(nr.decode(store.record)['external_verified'])
-        self.assertNotIn('rollback', h.copied)
+        self.assert_contained(h)
         self.assertEqual(locks, ['acquire', 'release'])
+        operator.recover()
+        self.assertEqual(h.copied['rollback'], 'latest-managed-data')
 
 
 if __name__ == '__main__':

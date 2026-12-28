@@ -7,7 +7,7 @@ host, domain_id, evolution_id, router_count=2, backend_count=1, alias_count=1,
 access_guard_count=4. Counts refer to verified matching definitions/attachments.
 verify_create_domain_pin(pin): schema, observed_at_ns, pin, workloads_started=0;
 must verify installed implementation against the reviewed SHA256 pin.
-remote_public_probe.verify_public(host, domain_id, evolution_id): schema,
+remote_public_probe.verify_public(host, domain_id, evolution_id, ids_hash): schema,
 observed_at_ns, host, domain_id, evolution_id, missing_status=401,
 invalid_status=401, valid_status=200, redirect_status=301 or 308,
 tls_valid=True, backend_attributed=True, instance_ids_sha256, denied_count=4.
@@ -172,6 +172,7 @@ class LiveProofs:
 
     def _native(self, items):
         evo = items['evolution']['Id']
+        require(self.c.quiet_check(evo) is True, 'provider-not-silent')
         raw = self.docker.run('exec', evo, 'node', '-e', DIRECT).stdout
         try:
             row = json.loads(raw)
@@ -209,10 +210,11 @@ class LiveProofs:
         routers = native_routing.validate_route(native_routing.decode(self.r.store.read_route()),
                                                self.r.protected, legacy=False)
         require(not any(k in routers for k in native_routing.SELECTORS), 'legacy-route-present')
-        self._collect(lambda: self.public.verify_public(identity['host'], identity['domain_id'], identity['evolution_id']),
+        self._collect(lambda: self.public.verify_public(identity['host'], identity['domain_id'], identity['evolution_id'], ids_hash),
                       {**identity, 'missing_status': 401, 'invalid_status': 401, 'valid_status': 200,
                        'tls_valid': True, 'backend_attributed': True,
                        'instance_ids_sha256': ids_hash, 'denied_count': 4}, redirect=True)
+        require(self._native(items) == (identity, ids_hash), 'public-backend-drift')
         self._unchanged(items)
         return True
 

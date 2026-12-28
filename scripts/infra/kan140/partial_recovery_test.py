@@ -87,7 +87,7 @@ class PartialRecoveryTests(unittest.TestCase):
                             return lifecycle.Coordinator(api=h, engine=h.c.engine, backup=h.backup,
                                 runtime=h.runtime, stage=lambda: self.fail('restaged'),
                                 transfer=lambda phase: self.fail('recopied'), fixture=None,
-                                gates=lambda: lifecycle.REQUIRED_GATES, files=files,
+                                gates=lambda: lifecycle.REQUIRED_GATES, files=files, quiet_check=h.c.quiet_check,
                                 rollback_freshness=h.c.source_freshness,
                                 rollback_targets=h.c.target_continuity,
                                 monotonic=lambda: h.now, sleep=h.sleep, seconds=2)

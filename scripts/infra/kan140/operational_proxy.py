@@ -33,8 +33,10 @@ import stat
 import time
 
 import managed_lifecycle
+import maintenance_fence
 import maintenance_store
 import native_routing
+import operational_host
 import panel_access
 import panel_client as panel
 import panel_preparation
@@ -426,7 +428,9 @@ class ExternalCheck:
             if name in reviewed:
                 # Exact comparison includes middlewares and unknown fields.
                 require(key == (name + '@file' if loaded else name)
-                        and same(config, reviewed[name]), 'cleanup-reviewed-router-drift')
+                        and (same(config, reviewed[name]) or
+                             (loaded and self._qualified(config, reviewed[name]))),
+                        'cleanup-reviewed-router-drift')
                 continue
             # Only a positive literal Host, optionally narrowed by PathPrefix,
             # proves non-overlap. Never infer safety from a hostname substring:
@@ -476,7 +480,65 @@ class ExternalCheck:
                 result[entry + '-' + kind] = row
         return result
 
-    def _loaded(self, item, prefix):
+    def _maintenance(self, http, owner):
+        # Guard files are separate from main.yaml. Never derive ownership from rawdata.
+        reserved = ('kan140-evolution-maintenance-', 'kan140-api-maintenance-')
+        names = {kind: {key for key in http[kind] if key.startswith(reserved)}
+                 for kind in ('routers', 'middlewares')}
+        expected = {'routers': set(), 'middlewares': set()}
+        if owner is not None:
+            guards = [operational_host.evo_guard(owner)]
+            # The panel fence can be absent before arming (see operational_exclusion).
+            if any(key.startswith(reserved[1]) for keys in names.values() for key in keys):
+                guards.append(maintenance_fence.guard_bytes(owner))
+            for guard in guards:
+                doc = decode(guard)['http']
+                for kind in expected:
+                    for name, rule in doc[kind].items():
+                        key = name + '@file'
+                        expected[kind].add(key)
+                        row = http[kind].get(key)
+                        require(type(row) is dict and row.get('status') == 'enabled',
+                                'cleanup-maintenance-missing')
+                        if kind == 'routers':
+                            require(same_guard_router(self._router_config(row), rule),
+                                    'cleanup-maintenance-router')
+                        else:
+                            config = {k: v for k, v in row.items() if k not in ('status', 'usedBy')}
+                            require(same(config, rule), 'cleanup-maintenance-middleware')
+        require(names == expected, 'cleanup-foreign-maintenance')
+        return expected['routers']
+
+    @staticmethod
+    def _qualified(config, expected):
+        refs = expected.get('middlewares')
+        return bool(refs) and same(config, dict(expected, middlewares=[x+'@file' for x in refs]))
+
+    def _native_rows(self, row, routes):
+        # Compare against the two already validated generated routers. Traefik
+        # computes default priority from the byte length of the rule.
+        keys = set()
+        for name, route in routes.items():
+            key = name+'@file'
+            actual = row['routers'].get(key)
+            require(type(actual) is dict and actual.get('status') == 'enabled'
+                    and self._qualified(self._router_config(actual),
+                        dict(route, priority=len(route['rule'].encode()))), 'loaded-native-router')
+            keys.add(key)
+        require(not any(k+'@file' in row['routers'] for k in native_routing.SELECTORS),
+                'loaded-legacy-selector')
+        target = next(iter(routes.values()))['service']+'@file'
+        service = row['services'].get(target)
+        url = f'http://{ALIAS}:8080/'
+        require(type(service) is dict and type(service.get('usedBy')) is list
+                and same(dict(service, usedBy=sorted(service['usedBy'])), {
+            'status': 'enabled', 'usedBy': sorted(keys), 'serverStatus': {url:'UP'},
+            'loadBalancer': {'servers':[{'url':url}], 'strategy':'wrr', 'passHostHeader':True,
+                             'responseForwarding':{'flushInterval':'100ms'}}}),
+            'loaded-native-service')
+        return keys, target
+
+    def _loaded(self, item, prefix, maintenance_owner, routes=None):
         start = time.time_ns()
         row = self.loaded_config(item['Id'], item['Networks']['easypanel']['IPAddress'])
         require(type(row) is dict and set(row) == {'schema', 'observed_at_ns', 'proxy_id',
@@ -485,8 +547,16 @@ class ExternalCheck:
                 and type(row['observed_at_ns']) is int
                 and start <= row['observed_at_ns'] <= time.time_ns(), 'loaded-read-stale')
         require(len(json.dumps(row, allow_nan=False).encode()) <= LIMIT, 'loaded-read-limit')
-        self._absent(row['routers'], row['services'], prefix, loaded=True)
         require(type(row['middlewares']) is dict, 'loaded-middlewares-shape')
+        require(type(row['routers']) is dict, 'cleanup-config-shape')
+        owned = self._maintenance(row, maintenance_owner)
+        services = row['services']
+        if routes is not None:
+            keys, target = self._native_rows(row, routes)
+            owned |= keys
+            services = {k:v for k,v in services.items() if k != target}
+        self._absent({k: v for k, v in row['routers'].items() if k not in owned},
+                     services, prefix, loaded=True)
         # Rawdata metadata is allowed, but never ignore routing-affecting fields.
         for name, expected in self.guards['http']['routers'].items():
             guard = row['routers'].get(name + '@file')
@@ -496,8 +566,25 @@ class ExternalCheck:
         return copy.deepcopy({k: row[k] for k in ('routers', 'services', 'middlewares')})
 
     @sanitized
-    def verify_removed(self, domain):
-        """Literal True only after DB, generated AND loaded absence, never delete/retry."""
+    def verify_loaded_native(self, domain_id, owner):
+        require(maintenance_fence.hex_pin(owner, 32), 'native-maintenance-owner')
+        prefix = self._installed()
+        main = self._files()[0]
+        domains = self._domains(domain_id)
+        self._routes(main, prefix, domains, domain_id)
+        routes = {k:v for k,v in decode(main)['http']['routers'].items()
+                  if k.startswith(('http-'+prefix+'-', 'https-'+prefix+'-'))}
+        require(len(routes) == 2, 'loaded-native-count')
+        item = self._proxy()
+        self._loaded(item, prefix, owner, routes)
+        require(same(item, self._proxy()), 'native-proxy-drift')
+        return True
+
+    @sanitized
+    def verify_removed(self, domain, *, maintenance_owner=None):
+        """Bind maintenance_owner from the trusted manifest during fenced cleanup only."""
+        require(maintenance_owner is None or maintenance_fence.hex_pin(maintenance_owner, 32),
+                'cleanup-maintenance-owner')
         require(callable(self.loaded_config), 'loaded-reader-required')
         require(type(domain) is dict and same(domain, panel.create_domain_payload(
                     domain.get('id'), certificate_resolver='letsencrypt')), 'cleanup-domain-identity')
@@ -506,10 +593,11 @@ class ExternalCheck:
         domains = self._domain_absent(domain)
         files = self._files()
         http = decode(files[0])['http']
+        self._maintenance(http, None)
         self._absent(http['routers'], http['services'], prefix, loaded=False)
         item = self._proxy()
-        loaded = self._loaded(item, prefix)
-        require(same(item, self._proxy()) and same(loaded, self._loaded(item, prefix))
+        loaded = self._loaded(item, prefix, maintenance_owner)
+        require(same(item, self._proxy()) and same(loaded, self._loaded(item, prefix, maintenance_owner))
                 and same(domains, self._domain_absent(domain)) and files == self._files()
                 and same(controller, self._controller_disabled()), 'cleanup-read-drift')
         self._installed()

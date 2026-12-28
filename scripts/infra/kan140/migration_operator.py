@@ -50,7 +50,7 @@ class MigrationOperator:
 
     def _dependencies(self):
         c, r = self.coordinator, self.routing
-        for name in ('operation_scope', 'cutover', 'recover', 'reconcile_partial',
+        for name in ('operation_scope', 'cutover', 'contain', 'recover', 'reconcile_partial',
                      'gates', 'workload_check', 'source_freshness'):
             require(callable(getattr(c, name, None)), 'coordinator-dependency-' + name)
         targets = getattr(c, 'target_continuity', None)
@@ -87,8 +87,18 @@ class MigrationOperator:
             require(self.coordinator.gates() == REQUIRED_GATES, 'external-gates-unproven')
             self.routing.begin(expected_route_sha256)
             lifecycle = self.coordinator.cutover()
-            self.routing.cutLegacy(self.native_preproof)
-            routing = self.routing.verifyNative(self.public_postproof)
+            try:
+                self.routing.cutLegacy(self.native_preproof)
+                routing = self.routing.verifyNative(self.public_postproof)
+            except BaseException as failure:
+                # Coordinator handles its own failures. After publication, stop
+                # only validated managed writers under the same backup lock.
+                try:
+                    self.coordinator.contain()
+                except BaseException as containment:
+                    # Quiescence is unproven. Never retry or roll back here.
+                    raise failure from containment
+                raise
             return {'lifecycle': lifecycle, 'routing': routing}
 
     def recover(self):
