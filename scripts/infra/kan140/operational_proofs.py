@@ -222,7 +222,7 @@ class LiveProofs:
         self._unchanged(items)
         return True
 
-    def public_return(self, exchange, expected_ids):
+    def public_return(self, exchange, expected_ids, expected_writer):
         """A new challenge against the recovered writer, never the Compose receipt."""
         def snapshot():
             self._guard()
@@ -236,6 +236,7 @@ class LiveProofs:
                        and i['Config']['Labels'].get('com.docker.swarm.service.id') == sid]
             require(len(writers) == 1, 'return-writer-count')
             evo = writers[0]['Id']
+            require(evo == expected_writer, 'return-writer-drift')
             row = self._direct(evo)
             require(row['instance_count'] == 1 and row['instance_ids_sha256'] == expected_ids,
                     'return-instance-drift')

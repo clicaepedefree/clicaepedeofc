@@ -98,7 +98,18 @@ class Supervisor:
                       and owner['runtime'] == 'compose' and owner['generation'] == 2
                       and c.swarm_zero() and c.verify_compose(check_quiet=True) is True,
                       'roundtrip-compose')
-        return dict(route_journal=self._route_state(returned), lifecycle=lifecycle.digest(state),
+        writers = {}
+        if returned:
+            inventory = c.engine.inventory()
+            for role, record in records.items():
+                rows = [item for item in inventory if item['State']['Running']
+                        and not item['State']['Restarting']
+                        and item['Config']['Labels'].get('com.docker.swarm.service.id') == record['service_id']]
+                m.require(len(rows) == 1 and m.hex_pin(rows[0]['Id']), 'roundtrip-writer-count')
+                item = rows[0]
+                writers[role] = dict(id=item['Id'], pin=lifecycle.container_pin(item),
+                                     started=item['State'].get('StartedAt'), restarts=item.get('RestartCount'))
+        return dict(writers=writers, route_journal=self._route_state(returned), lifecycle=lifecycle.digest(state),
                     ownership=lifecycle.digest(owner))
 
     def _checkpoint(self, stage):
@@ -122,12 +133,18 @@ class Supervisor:
         self._unchanged()
         return True
 
+    def _verify_public(self):
+        self._unchanged()
+        entry = self.previous['history'][-1]
+        m.require(entry['stage'] == 'return-published', 'roundtrip-public-order')
+        return self.public(entry['evidence']['writers']['evolution']['id'])
+
     def run(self):
         m.require(not self.used, 'roundtrip-single-use')
         self.used = True
         self._boundary()
         result = self.op.rehearse(self.route, checkpoint=self._checkpoint,
-                                  verify_return=self.public, maintenance_lock=self.lock)
+                                  verify_return=self._verify_public, maintenance_lock=self.lock)
         self._unchanged()
         m.require(result['return_verified'] is True and self.previous['history'][-1]['stage'] == STEPS[-1],
                   'roundtrip-incomplete')

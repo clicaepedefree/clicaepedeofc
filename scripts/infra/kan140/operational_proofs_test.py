@@ -97,11 +97,13 @@ class ProofTests(unittest.TestCase):
         self.items['evolution']['Config']['Labels'] = {'com.docker.swarm.service.id': 'svc'}
         self.c.rollback_healthy = Mock(return_value=True)
         self.routing.proxy_cleanup = Mock(return_value=True)
-        self.assertTrue(self.proofs.public_return(self.public, 'c'*64))
+        self.assertTrue(self.proofs.public_return(self.public, 'c'*64, self.items['evolution']['Id']))
         self.assertEqual(self.c.rollback_healthy.call_count, 2)
         self.assertEqual(self.routing.proxy_cleanup.call_count, 2)
         with self.assertRaisesRegex(p.Rejected, 'return-instance-drift'):
-            self.proofs.public_return(self.public, 'a'*64)
+            self.proofs.public_return(self.public, 'a'*64, self.items['evolution']['Id'])
+        with self.assertRaisesRegex(p.Rejected, 'return-writer-drift'):
+            self.proofs.public_return(self.public, 'c'*64, 'b'*64)
         self.public.verify_public.assert_called_once()
 
     def test_before_deploy_rejects_diverged_copy(self):

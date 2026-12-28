@@ -130,7 +130,7 @@ class RoundtripIntegrationTests(unittest.TestCase):
         with lock.acquire(timeout=1):
             sup = Supervisor(self.operator, lock=lock, owner='a'*32, policy_sha256='b'*64,
                              route_sha256=nr.digest(self.original), deadline=time.monotonic()+60,
-                             verify_public_return=verify or self.verify_return)
+                             verify_public_return=verify or (lambda cid: cid == 'f'*64 and self.verify_return()))
             result = sup.run()
             with self.assertRaisesRegex(RuntimeError, 'roundtrip-receipt-invalid'):
                 sup.verify_completion(dict(result, generation=2))
@@ -148,16 +148,26 @@ class RoundtripIntegrationTests(unittest.TestCase):
 
     def test_return_not_confirmed(self):
         with self.assertRaisesRegex(RuntimeError, 'roundtrip-return-unproven'):
-            self.supervised(lambda: False)
+            self.supervised(lambda cid: False)
         self.assertEqual(self.h.files.read('roundtrip.json')['history'][-1]['stage'], 'return-published')
 
     def test_owner_corrupted_during_public_check(self):
-        def corrupt():
+        def corrupt(cid):
             self.verify_return()
             self.h.files.write('ownership.json', {})
             return True
         with self.assertRaisesRegex(RuntimeError, 'roundtrip-owner-drift'):
             self.supervised(corrupt)
+
+    def test_replacement_after_public_check_blocks_receipt(self):
+        def replace(cid):
+            self.verify_return()
+            item = self.h.sdk.items.pop(cid)
+            item['Id'] = 'b'*64
+            self.h.sdk.items[item['Id']] = item
+            return True
+        with self.assertRaisesRegex(RuntimeError, 'roundtrip-proof-drift'):
+            self.supervised(replace)
 
     def test_journal_cannot_be_reused(self):
         self.h.files.values['roundtrip.json'] = {}
