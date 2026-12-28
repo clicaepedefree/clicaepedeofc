@@ -167,9 +167,10 @@ class Coordinator:
     when this library is explicitly invoked by an external trusted caller.
     fixture is an existing preparation.Preparation built from its trusted journal.
     gates is a callable rechecking operator evidence, not a deployment flag.
+    quiet_check(container_id) must freshly prove QA silence and return exactly True.
     """
     def __init__(self, *, api, engine, backup, runtime, stage, transfer, fixture,
-                 gates, files=None, before_deploy=None, workload_check=None, rollback_freshness=None,
+                 gates, quiet_check, files=None, before_deploy=None, workload_check=None, rollback_freshness=None,
                  rollback_targets=None, before_rollback_resume=None, seconds=600,
                  monotonic=time.monotonic, sleep=time.sleep):
         require(type(seconds) in (int, float) and 0 < seconds <= 900, 'deadline-policy')
@@ -178,6 +179,8 @@ class Coordinator:
         self.files = files or Files(backup, runtime)
         self.clock, self.sleep, self.seconds = monotonic, sleep, seconds
         self.state = None
+        require(callable(quiet_check), 'quiet-check-hook')
+        self.quiet_check = quiet_check
         require(before_deploy is None or callable(before_deploy), 'before-deploy-hook')
         self.before_deploy = before_deploy
         require(workload_check is None or callable(workload_check), 'workload-check-hook')
@@ -343,7 +346,25 @@ class Coordinator:
         if conformance and self.workload_check is not None:
             self.workload_check(item)
 
-    def verify_compose(self):
+    def prove_quiet(self, cid):
+        try:
+            proven = self.quiet_check(cid)
+        except Exception as error:
+            raise Rejected('qa-quiet-unproven') from error
+        require(proven is True, 'qa-quiet-unproven')
+
+    def prove_legacy_quiet(self):
+        service = self.service('evolution')
+        live = [item for item in self.engine.inventory()
+                if item['Config']['Labels'].get('com.docker.swarm.service.id') == service['ID']
+                and (item['State']['Running'] or item['State']['Restarting'])]
+        require(len(live) == 1 and live[0]['State']['Running'] is True
+                and live[0]['State']['Restarting'] is False
+                and live[0]['Id'] == self.state['stage']['records']['evolution'].get('container_id'),
+                'legacy-evolution-drift')
+        self.prove_quiet(live[0]['Id'])
+
+    def verify_compose(self, *, check_quiet=False):
         self.validate_stage()
         rows = [c for c in self.engine.inventory()
                 if c['Config']['Labels'].get('com.docker.compose.project') == PROJECT]
@@ -368,6 +389,8 @@ class Coordinator:
                     and not state.get('OOMKilled', False), 'compose-unhealthy')
             pending |= (state['Running'] is not True or state['Restarting'] is not False
                         or health != 'healthy')
+        if not pending and check_quiet:
+            self.prove_quiet(workloads[roles.index('evolution')]['Id'])
         return not pending
 
     def copy_data(self, phase):
@@ -486,7 +509,7 @@ class Coordinator:
         self.quiescent(set(self.runtime.VOLUMES.values()) | set(managed.OLD_VOLUMES.values()))
         require(self.native().get('enabled') is False, 'controller-reenabled')
         self.idle()
-        self.wait(lambda: self.rollback_healthy(records))
+        self.wait(lambda: self.rollback_healthy(records, check_quiet=True))
         self.verify_rollback_freshness()
         self.verify_rollback_targets()
         require(same(self.files.read('managed'), sentinel) and same(self.files.read('ownership.json'), manifest),
@@ -602,10 +625,11 @@ class Coordinator:
                 and mounts[0].get('ReadOnly', False) is False, 'rollback-mount-shape')
         return actual
 
-    def rollback_healthy(self, records, roles=ROLES):
+    def rollback_healthy(self, records, roles=ROLES, *, check_quiet=False):
         services = {r: self.rollback_service(r, records) for r in ROLES}
         rows = self.engine.inventory()
         ready = True
+        evolution_id = None
         for role in ROLES:
             service = services[role]
             writers = []
@@ -627,12 +651,36 @@ class Coordinator:
                         'rollback-container-mount')
                 writers.append(item)
             require(len(writers) <= 1, 'rollback-container-count')
+            if role == 'evolution' and writers:
+                evolution_id = writers[0]['Id']
             if role in roles:
                 ready &= (service['Spec']['Mode']['Replicated']['Replicas'] == 1
                           and len(writers) == 1 and writers[0]['State']['Running'] is True
                           and writers[0]['State']['Restarting'] is False
                           and not writers[0]['State'].get('OOMKilled', False)
                           and writers[0]['State'].get('Health', {}).get('Status') == 'healthy')
+        if ready and check_quiet:
+            require('evolution' in roles and evolution_id is not None, 'rollback-evolution-missing')
+            try:
+                self.prove_quiet(evolution_id)
+            except BaseException:
+                # Only stop the rollback writer we just checked. Never retry
+                # an ambiguous update or switch back to stale volumes.
+                before = services['evolution']
+                require(self.gates() == REQUIRED_GATES and
+                        same(self.rollback_service('evolution', records), before),
+                        'quiet-containment-drift')
+                stopped = copy.deepcopy(before['Spec'])
+                stopped['Mode']['Replicated']['Replicas'] = 0
+                self.mutate('contain-rollback-evolution', lambda: self.engine.update(before, stopped))
+                def stopped_and_drained():
+                    current = self.rollback_service('evolution', records)
+                    return same(current['Spec'], stopped) and not any(
+                        item['Config']['Labels'].get('com.docker.swarm.service.id') == before['ID']
+                        and (item['State']['Running'] or item['State']['Restarting'])
+                        for item in self.engine.inventory())
+                self.wait(stopped_and_drained)
+                raise
         return ready
 
     def contain(self):
@@ -683,6 +731,7 @@ class Coordinator:
                 stage = self.mutate('stage', self.stage)
                 self.checkpoint('staged', stage=stage)
                 self.validate_stage()
+                self.prove_legacy_quiet()
                 self.mutate('fence', lambda: self.files.write('managed', {'schema': 1, 'generation': 1}))
                 for role in ('evolution', 'postgres', 'redis'):
                     self.scale(role, 0)
@@ -708,7 +757,7 @@ class Coordinator:
                 self.api_mutation('enable-existing', 'startComposeService', panel.service_payload())
                 require(self.native().get('enabled') is True, 'controller-enable-unproven')
                 self.idle()
-                self.wait(self.verify_compose)
+                self.wait(lambda: self.verify_compose(check_quiet=True))
                 owner = {'schema': 1, 'state': 'active', 'runtime': 'compose', 'generation': 2,
                          'project': PROJECT, 'source': {'path': str(self.runtime.ROOT / 'compose.json'),
                          'sha256': stage['source_sha256']}, 'services': {r: stage['compose']['services'][r]['image'] for r in ROLES},

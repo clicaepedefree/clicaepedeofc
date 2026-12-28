@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import managed_lifecycle as lifecycle
 
@@ -131,8 +131,8 @@ class Harness:
                     'UpdateConfig': {'Order': 'stop-first'}, 'EndpointSpec': {'Mode': 'vip'}}
             service = {'ID': sid, 'Version': {'Index': 10}, 'Spec': spec}
             self.sdk.services[sid] = copy.deepcopy(service)
-            self.records[role] = {'service': service}
             cid = str(index + 4) * 64
+            self.records[role] = {'service': service, 'container_id': cid}
             self.sdk.items[cid] = container(role, cid, image,
                 {'com.docker.swarm.service.id': sid}, lifecycle.managed.OLD_VOLUMES[role])
         self.stage = {'generation': 2, 'compose': self.compose, 'records': self.records,
@@ -159,7 +159,9 @@ class Harness:
             publish=self.publish, Runtime=lambda executor: self.active())
         fixture = SimpleNamespace(reconcile=self.reconcile, wait_container=lambda: copy.deepcopy(self.dummy),
                                   source={'dummy': True})
+        self.quiet_check = Mock(return_value=True)
         self.c = lifecycle.Coordinator(api=self, engine=lifecycle.Engine(self.sdk, full_spec_reviewed=True),
+            quiet_check=self.quiet_check,
             backup=self.backup, runtime=self.runtime, stage=self.staging, transfer=self.transfer,
             fixture=fixture, gates=lambda: lifecycle.REQUIRED_GATES, files=self.files,
             rollback_freshness=lambda expected, **kw: copy.deepcopy(expected) if
@@ -253,6 +255,53 @@ class Harness:
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_quiet_required_before_fence_and_shutdown(self):
+        for result in (False, None, 1, RuntimeError('probe failed')):
+            with self.subTest(result=result):
+                h = Harness()
+                h.quiet_check.side_effect = [result]
+                with self.assertRaisesRegex(lifecycle.Rejected, 'qa-quiet-unproven'):
+                    h.c.cutover()
+                h.quiet_check.assert_called_once_with('6' * 64)
+                self.assertFalse(h.files.exists('managed'))
+                self.assertEqual(h.sdk.updates, [])
+                self.assertEqual(h.copies, [])
+
+    def test_stale_legacy_id_never_probed(self):
+        h = Harness()
+        h.records['evolution']['container_id'] = '4' * 64
+        with self.assertRaisesRegex(lifecycle.Rejected, 'legacy-evolution-drift'):
+            h.c.cutover()
+        h.quiet_check.assert_not_called()
+        self.assertEqual(h.sdk.updates, [])
+
+    def test_managed_quiet_failure_contains_before_publication(self):
+        h = Harness()
+        h.quiet_check.side_effect = [True, False]
+        with self.assertRaisesRegex(lifecycle.Rejected, 'qa-quiet-unproven'):
+            h.c.cutover()
+        self.assertEqual(h.quiet_check.call_args_list, [call('6' * 64), call('9' * 64)])
+        self.assertIn('enable-existing-done', h.files.events)
+        self.assertNotIn('publish-compose-intent', h.files.events)
+        self.assertFalse(h.enabled)
+        self.assertIn('9' * 64, h.sdk.stopped)
+
+    def test_rollback_and_each_reconciliation_need_fresh_quiet_proof(self):
+        h = Harness()
+        h.quiet_check.side_effect = [True, True, False, False, True]
+        h.c.cutover()
+        for operation in (h.c.recover, h.c.reconcile_partial):
+            with self.assertRaisesRegex(lifecycle.Rejected, 'qa-quiet-unproven'):
+                operation()
+            self.assertEqual(h.files.read('ownership.json')['state'], 'recovering')
+            self.assertNotIn('publish-swarm-intent', h.files.events)
+            self.assertFalse(h.sdk.items['f' * 64]['State']['Running'])
+            self.assertEqual(h.files.events[-1], 'contain-rollback-evolution-done')
+        self.assertEqual(h.c.reconcile_partial()['runtime'], 'swarm')
+        self.assertEqual(h.quiet_check.call_args_list,
+                         [call('6' * 64), call('9' * 64)] + [call('f' * 64)] * 3)
+        self.assertEqual(h.copies, ['cutover', 'rollback'])
+
     def test_before_deploy_hook_locked_after_source_and_before_single_deploy(self):
         h = Harness()
         def register():

@@ -39,6 +39,21 @@ const fs=require('node:fs');
 """
 
 
+def verify_silence(docker, container_id):
+    """Read the actual paired QA instance, never update provider settings."""
+    result = docker.run('exec', container_id, 'node', '-e', SILENT_JS)
+    m.require(type(result.stdout) is bytes and len(result.stdout) <= 4096,
+              'completion-silence-response')
+    try:
+        silent = json.loads(result.stdout)
+    except Exception:
+        raise m.Rejected('completion-silence-response') from None
+    m.require(type(silent) is dict and set(silent) == {'calls_paused', 'webhook_paused', 'provider_state'}
+              and silent['calls_paused'] is True and silent['webhook_paused'] is True
+              and silent['provider_state'] == 'open', 'completion-bot-not-silent')
+    return True
+
+
 class Completion:
     def __init__(self, docker, runtime, api, trusted_bytes, *, owner, source_sha256, guard_sha256,
                  deadline_check, exists=os.path.lexists):
@@ -87,16 +102,7 @@ class Completion:
         self._fixed()
         _, records = managed.baseline(self.docker)
         identity = self._identity(records)
-        result = self.docker.run('exec', records['evolution']['container_id'],
-                                 'node', '-e', SILENT_JS)
-        m.require(type(result.stdout) is bytes and len(result.stdout) <= 4096,
-                  'completion-silence-response')
-        try:
-            silent = json.loads(result.stdout)
-        except Exception:
-            raise m.Rejected('completion-silence-response') from None
-        m.require(silent == dict(calls_paused=True, webhook_paused=True, provider_state='open'),
-                  'completion-bot-not-silent')
+        verify_silence(self.docker, records['evolution']['container_id'])
         self._fixed()
         _, after = managed.baseline(self.docker)
         m.require(self._identity(after) == identity, 'completion-service-read-drift')

@@ -1,0 +1,42 @@
+"""Bind native QA proofs only inside an independently fenced transaction.
+
+No CLI or automatic actions. The caller owns the verified manifest, exclusion,
+stage, transfer, authenticated SSH channel and a supervised outer deadline.
+"""
+from functools import partial
+
+import managed_lifecycle
+import maintenance_fence as m
+import migration_operator
+import native_routing
+import operational_completion
+import operational_proofs
+import operational_proxy as proxy
+import public_exchange
+import rollback_freshness
+
+
+def bind(*, api, engine, backup, runtime, docker, fixture, stage, transfer,
+         gates, fence, domain_id, owner, admin_address, default_hostname,
+         guard_pin, pristine_files, read_fd, write_fd, deadline):
+    m.require(m.hex_pin(owner, 32) and callable(fence) and fence() is True,
+              'migration-fence-required')
+    external = proxy.ExternalCheck(docker, proxy.ProxyFiles(fence), api,
+        admin_address=admin_address, default_hostname=default_hostname,
+        loaded_config=proxy.DockerLoadedConfig(docker))
+    m.require(external.guard_sha256 == guard_pin, 'migration-guard-drift')
+    routing = native_routing.Routing(api, native_routing.Files(fence),
+        lambda: api.call('listDomains', {}), domain_id=domain_id, fence=fence,
+        proxy_cleanup=partial(external.verify_removed, maintenance_owner=owner))
+    coordinator = managed_lifecycle.Coordinator(api=api, engine=engine, backup=backup,
+        runtime=runtime, stage=stage, transfer=transfer, fixture=fixture, gates=gates,
+        quiet_check=partial(operational_completion.verify_silence, docker),
+        rollback_freshness=rollback_freshness.RollbackFreshness(docker, runtime),
+        rollback_targets=rollback_freshness.RollbackTargets(docker, runtime))
+    public = public_exchange.PublicExchange(read_fd, write_fd, deadline=deadline)
+    proofs = operational_proofs.LiveProofs(coordinator, routing, docker, engine, runtime,
+        api, external, pristine_files, public, create_domain_pin=proxy.BACKEND_SHA256)
+    coordinator.workload_check = proofs.workload_check
+    return migration_operator.MigrationOperator(coordinator=coordinator, routing=routing,
+        before_deploy=proofs.before_deploy, native_preproof=proofs.native_preproof,
+        public_postproof=proofs.public_postproof, managed_quiesced=proofs.managed_quiesced)

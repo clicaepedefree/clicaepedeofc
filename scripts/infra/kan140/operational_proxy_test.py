@@ -266,6 +266,84 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(sum(c[0] == 'loaded_config' for c in self.f.calls), 2)
         self.assertGreaterEqual(self.f.calls.count(('listDomains', {})), 2)
 
+    def maintenance(self, *, qualified=False, admin=False):
+        self.f.removal()
+        guards = [proxy.operational_host.evo_guard('a' * 32)]
+        if admin:
+            guards.append(proxy.maintenance_fence.guard_bytes('a' * 32))
+        for guard in guards:
+            http = json.loads(guard)['http']
+            for name, row in http['routers'].items():
+                if qualified:
+                    row['middlewares'][0] += '@file'
+                self.f.loaded['routers'][name + '@file'] = dict(
+                    row, status='enabled', using=row['entryPoints'],
+                    observability=proxy.GUARD_OBSERVABILITY)
+            for name, row in http['middlewares'].items():
+                self.f.loaded['middlewares'][name + '@file'] = dict(
+                    row, status='enabled', usedBy=[k + '@file' for k in http['routers']])
+
+    def test_removed_exact_maintenance(self):
+        for qualified in (True, False):
+            for admin in (True, False):
+                with self.subTest(qualified=qualified, admin=admin):
+                    self.maintenance(qualified=qualified, admin=admin)
+                    self.assertIs(self.f.check.verify_removed(
+                        self.f.domain, maintenance_owner='a' * 32), True)
+
+    def test_removed_requires_trusted_owner_and_complete_guard(self):
+        self.maintenance()
+        for owner in (None, 'b' * 32, 'a' * 31, True):
+            with self.subTest(owner=owner), self.assertRaisesRegex(proxy.Rejected, 'maintenance'):
+                self.f.check.verify_removed(self.f.domain, maintenance_owner=owner)
+        self.f.removal()
+        with self.assertRaisesRegex(proxy.Rejected, 'maintenance-missing'):
+            self.f.check.verify_removed(self.f.domain, maintenance_owner='a' * 32)
+
+    def test_removed_rejects_changed_or_foreign_maintenance(self):
+        router = 'kan140-evolution-maintenance-https@file'
+        middleware = 'kan140-evolution-maintenance-owner@file'
+        for key, change in (
+                (router, {'rule': 'Host(`other.example`)'}),
+                (router, {'service': 'other'}), (router, {'priority': True}),
+                (router, {'tls': {'options': 'other'}}),
+                (router, {'middlewares': [middleware.replace('@file', '@docker')]}),
+                (router, {'status': 'disabled'}), (router, {'extra': True}),
+                (middleware, {'status': 'disabled'}), (middleware, {'extra': True}),
+                ('kan140-api-maintenance-owner@file', {'headers': {}})):
+            with self.subTest(key=key, change=change):
+                self.maintenance(admin=True)
+                self.f.loaded['routers' if key == router else 'middlewares'][key].update(change)
+                with self.assertRaisesRegex(proxy.Rejected, 'maintenance'):
+                    self.f.check.verify_removed(self.f.domain, maintenance_owner='a' * 32)
+        for kind, key in (('routers', router), ('middlewares', middleware)):
+            for case in ('missing', 'foreign', 'main'):
+                with self.subTest(kind=kind, case=case):
+                    self.maintenance()
+                    rows = self.f.loaded[kind]
+                    if case == 'missing':
+                        del rows[key]
+                    elif case == 'foreign':
+                        rows[key.replace('@file', '@docker')] = rows[key]
+                    else:
+                        self.f.main['http'][kind][key.split('@')[0]] = rows[key]
+                    with self.assertRaisesRegex(proxy.Rejected, 'maintenance'):
+                        self.f.check.verify_removed(self.f.domain, maintenance_owner='a' * 32)
+
+    def test_removed_rechecks_maintenance_owner(self):
+        self.maintenance()
+        original = self.f.loaded_config
+
+        def changing(*args):
+            result = original(*args)
+            row = self.f.loaded['middlewares']['kan140-evolution-maintenance-owner@file']
+            row['headers']['customResponseHeaders'][proxy.maintenance_fence.HEADER] = 'b' * 32
+            return result
+
+        with patch.object(self.f.check, 'loaded_config', changing):
+            with self.assertRaisesRegex(proxy.Rejected, 'maintenance-middleware'):
+                self.f.check.verify_removed(self.f.domain, maintenance_owner='a' * 32)
+
     def test_loaded_guard_observability_absent_or_exact_default(self):
         for count in (0, 1, 4):
             with self.subTest(present=count):

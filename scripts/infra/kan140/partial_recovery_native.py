@@ -342,6 +342,8 @@ def run(args):
         c = (FaultCoordinator if fault else FixtureCoordinator)(
             api=LocalPanel(files, panel), engine=engine, backup=backup, runtime=runtime,
             stage=forbidden, transfer=forbidden, fixture=None, gates=None, files=files,
+            # Isolated synthetic workload has no provider or messaging credentials.
+            quiet_check=lambda cid: True,
             rollback_freshness=freshness.RollbackFreshness(docker, runtime, timeout=20),
             rollback_targets=freshness.RollbackTargets(docker, runtime, timeout=20),
             seconds=max(1, min(60, work_end - time.monotonic())))

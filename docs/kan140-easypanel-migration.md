@@ -1,5 +1,36 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## Operador de migracao: integracao das provas de QA
+
+KAN-162 encerrada: ensaio 208b aprovado, seis timers e tres dispatchers
+restaurados automaticamente. Nao reproduzir o recibo nem usar o manifesto
+desse ensaio para cortar dados. O restore.py instalado depois dele tem pin
+fe63b71c2fbaa46bd9fca64ebafc5094c8dc9c739259f3f7fe0f22db262b8529.
+Retorno isolado do backup externo aprovado em 146,766s, incluindo reinicio
+de Compose, sessao, Redis e PostgreSQL. Nao equivale a rollback da rota real.
+
+O bind de migration_bindings exige exclusao preexistente. Liga o operador
+aos coletores de silencio, backend, publicacao e retirada de rota, e as
+provas de continuidade dos volumes. Nao cria uma janela nem inicia deploy.
+Nunca ligar as respostas, recusar ligacoes ou enviar teste pelo telefone
+pessoal. Verificar tambem o worker e a configuracao do app fora do container.
+
+O supervisor do PC deve reservar um canal SSH autenticado sem PTY, com
+descritores dedicados. A VPS envia uma linha JSON com nonce aleatorio,
+host, domain_id, evolution_id e expected_instance_ids_sha256. O observador
+externo valida a identidade e usa a chave somente em memoria, sem escrever
+credenciais, logs ou corpos HTTP no canal. Uma resposta JSON por linha,
+ate 4096 bytes em 55s, sem retry. O relogio do PC nao determina frescor.
+Atribuicao exige revalidar o backend, banco, container e silencio depois.
+Recusa TLS no IP ou alias nao substitui a verificacao das regras carregadas.
+
+Antes do corte: integrar o supervisor e a exclusao por fase (o escopo
+MAINTENANCE_EXERCISE_NO_DATA_CUT rejeita mudancas de controlador e volumes),
+verificar a rota nativa efetivamente carregada, ensaiar reversao completa e
+revisar os pins do novo pacote. Falha apos publicacao exige manter bloqueios
+e verificar a contencao dos escritores; nao reativar volumes antigos, repetir
+mutacoes ambiguas, liberar a manutencao ou considerar o rollback concluido.
+
 ## KAN-162: confirmar a etapa ExecStartPost da recuperacao
 
 No ensaio do #206, a retomada parou em restore-job-root-missing na

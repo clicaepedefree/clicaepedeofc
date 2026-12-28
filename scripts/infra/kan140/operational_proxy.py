@@ -33,8 +33,10 @@ import stat
 import time
 
 import managed_lifecycle
+import maintenance_fence
 import maintenance_store
 import native_routing
+import operational_host
 import panel_access
 import panel_client as panel
 import panel_preparation
@@ -476,7 +478,36 @@ class ExternalCheck:
                 result[entry + '-' + kind] = row
         return result
 
-    def _loaded(self, item, prefix):
+    def _maintenance(self, http, owner):
+        # Guard files are separate from main.yaml. Never derive ownership from rawdata.
+        reserved = ('kan140-evolution-maintenance-', 'kan140-api-maintenance-')
+        names = {kind: {key for key in http[kind] if key.startswith(reserved)}
+                 for kind in ('routers', 'middlewares')}
+        expected = {'routers': set(), 'middlewares': set()}
+        if owner is not None:
+            guards = [operational_host.evo_guard(owner)]
+            # The panel fence can be absent before arming (see operational_exclusion).
+            if any(key.startswith(reserved[1]) for keys in names.values() for key in keys):
+                guards.append(maintenance_fence.guard_bytes(owner))
+            for guard in guards:
+                doc = decode(guard)['http']
+                for kind in expected:
+                    for name, rule in doc[kind].items():
+                        key = name + '@file'
+                        expected[kind].add(key)
+                        row = http[kind].get(key)
+                        require(type(row) is dict and row.get('status') == 'enabled',
+                                'cleanup-maintenance-missing')
+                        if kind == 'routers':
+                            require(same_guard_router(self._router_config(row), rule),
+                                    'cleanup-maintenance-router')
+                        else:
+                            config = {k: v for k, v in row.items() if k not in ('status', 'usedBy')}
+                            require(same(config, rule), 'cleanup-maintenance-middleware')
+        require(names == expected, 'cleanup-foreign-maintenance')
+        return expected['routers']
+
+    def _loaded(self, item, prefix, maintenance_owner):
         start = time.time_ns()
         row = self.loaded_config(item['Id'], item['Networks']['easypanel']['IPAddress'])
         require(type(row) is dict and set(row) == {'schema', 'observed_at_ns', 'proxy_id',
@@ -485,8 +516,11 @@ class ExternalCheck:
                 and type(row['observed_at_ns']) is int
                 and start <= row['observed_at_ns'] <= time.time_ns(), 'loaded-read-stale')
         require(len(json.dumps(row, allow_nan=False).encode()) <= LIMIT, 'loaded-read-limit')
-        self._absent(row['routers'], row['services'], prefix, loaded=True)
         require(type(row['middlewares']) is dict, 'loaded-middlewares-shape')
+        require(type(row['routers']) is dict, 'cleanup-config-shape')
+        owned = self._maintenance(row, maintenance_owner)
+        self._absent({k: v for k, v in row['routers'].items() if k not in owned},
+                     row['services'], prefix, loaded=True)
         # Rawdata metadata is allowed, but never ignore routing-affecting fields.
         for name, expected in self.guards['http']['routers'].items():
             guard = row['routers'].get(name + '@file')
@@ -496,8 +530,10 @@ class ExternalCheck:
         return copy.deepcopy({k: row[k] for k in ('routers', 'services', 'middlewares')})
 
     @sanitized
-    def verify_removed(self, domain):
-        """Literal True only after DB, generated AND loaded absence, never delete/retry."""
+    def verify_removed(self, domain, *, maintenance_owner=None):
+        """Bind maintenance_owner from the trusted manifest during fenced cleanup only."""
+        require(maintenance_owner is None or maintenance_fence.hex_pin(maintenance_owner, 32),
+                'cleanup-maintenance-owner')
         require(callable(self.loaded_config), 'loaded-reader-required')
         require(type(domain) is dict and same(domain, panel.create_domain_payload(
                     domain.get('id'), certificate_resolver='letsencrypt')), 'cleanup-domain-identity')
@@ -506,10 +542,11 @@ class ExternalCheck:
         domains = self._domain_absent(domain)
         files = self._files()
         http = decode(files[0])['http']
+        self._maintenance(http, None)
         self._absent(http['routers'], http['services'], prefix, loaded=False)
         item = self._proxy()
-        loaded = self._loaded(item, prefix)
-        require(same(item, self._proxy()) and same(loaded, self._loaded(item, prefix))
+        loaded = self._loaded(item, prefix, maintenance_owner)
+        require(same(item, self._proxy()) and same(loaded, self._loaded(item, prefix, maintenance_owner))
                 and same(domains, self._domain_absent(domain)) and files == self._files()
                 and same(controller, self._controller_disabled()), 'cleanup-read-drift')
         self._installed()
