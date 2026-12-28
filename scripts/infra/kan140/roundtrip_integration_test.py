@@ -106,6 +106,65 @@ class RoundtripIntegrationTests(unittest.TestCase):
         return self.operator.rehearse(nr.digest(self.original), checkpoint=self.checkpoint,
                                       verify_return=self.verify_return)
 
+    def supervised(self, verify=None):
+        from operational_host import SharedLock
+        from roundtrip_supervisor import Supervisor
+        import time
+        from pathlib import Path
+        h = self.h
+        h.backup.ROOT = Path('/var/lib/clicaepede/kan133')
+        h.runtime._lock_depth = 0
+        locked = h.backup.locked
+
+        @contextmanager
+        def tracked(path):
+            with locked(path):
+                h.runtime._lock_depth = 1
+                try:
+                    yield
+                finally:
+                    h.runtime._lock_depth = 0
+
+        h.backup.locked = tracked
+        lock = SharedLock(h.backup, h.runtime, ownership_check=lambda: h.files.held)
+        with lock.acquire(timeout=1):
+            sup = Supervisor(self.operator, lock=lock, owner='a'*32, policy_sha256='b'*64,
+                             route_sha256=nr.digest(self.original), deadline=time.monotonic()+60,
+                             verify_public_return=verify or self.verify_return)
+            result = sup.run()
+            with self.assertRaisesRegex(RuntimeError, 'roundtrip-receipt-invalid'):
+                sup.verify_completion(dict(result, generation=2))
+            return result
+
+    def test_supervised(self):
+        import roundtrip_supervisor as rt
+        result = self.supervised()
+        record = self.h.files.read(rt.RECORD)
+        self.assertEqual(tuple(e['stage'] for e in record['history']), rt.STEPS)
+        self.assertEqual(result['receipt'], rt.lifecycle.digest(record))
+        self.assertFalse(result['maintenance_released'])
+        self.assertEqual(self.events.count('acquire'), 1)
+        self.assertEqual(self.events.count('release'), 1)
+
+    def test_return_not_confirmed(self):
+        with self.assertRaisesRegex(RuntimeError, 'roundtrip-return-unproven'):
+            self.supervised(lambda: False)
+        self.assertEqual(self.h.files.read('roundtrip.json')['history'][-1]['stage'], 'return-published')
+
+    def test_owner_corrupted_during_public_check(self):
+        def corrupt():
+            self.verify_return()
+            self.h.files.write('ownership.json', {})
+            return True
+        with self.assertRaisesRegex(RuntimeError, 'roundtrip-owner-drift'):
+            self.supervised(corrupt)
+
+    def test_journal_cannot_be_reused(self):
+        self.h.files.values['roundtrip.json'] = {}
+        with self.assertRaisesRegex(RuntimeError, 'roundtrip-existing'):
+            self.supervised()
+        self.assertEqual(self.api.calls, [])
+
     def test_current_data_and_routes_return_under_one_lock(self):
         result = self.rehearse()
         self.assertFalse(self.h.files.held)

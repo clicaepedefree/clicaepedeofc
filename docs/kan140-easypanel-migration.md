@@ -24,7 +24,17 @@ ate 4096 bytes em 55s, sem retry. O relogio do PC nao determina frescor.
 Atribuicao exige revalidar o backend, banco, container e silencio depois.
 Recusa TLS no IP ou alias nao substitui a verificacao das regras carregadas.
 
-Antes do corte: integrar o supervisor e a exclusao por fase (o escopo
+Ensaio de ida e volta: bind_rehearsal exige o lock compartilhado ja adquirido,
+hash das instancias anterior ao corte e um observador para DOIS desafios
+independentes (Compose e Swarm recuperado). roundtrip.json registra cinco
+etapas, com recibo vinculado a janela e politica. Nao reutilizar esse arquivo.
+O supervisor revalida a geracao 3, volumes, saude, silencio, rota restaurada
+e Compose desativado. O recibo maintenance_released=false nao libera timers.
+Testes: roundtrip_integration_test simula I/O com controladores reais;
+route_roundtrip_native_test usa Traefik real com backends sinteticos no CI.
+Nenhum desses testes altera o projeto QA no EasyPanel.
+
+Antes do corte: integrar a liberacao do supervisor e a exclusao por fase (o escopo
 MAINTENANCE_EXERCISE_NO_DATA_CUT rejeita mudancas de controlador e volumes),
 verificar a rota nativa efetivamente carregada, ensaiar reversao completa e
 revisar os pins do novo pacote. Falha apos publicacao exige manter bloqueios
