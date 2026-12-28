@@ -27,8 +27,13 @@ class BindingTests(unittest.TestCase):
         self.args['docker'].run.assert_not_called()
         self.assertEqual(operator.routing.proxy_cleanup.keywords, {'maintenance_owner':'a'*32})
         self.assertIs(operator.coordinator.quiet_check.func, b.operational_completion.verify_silence)
-        self.assertIs(operator.public_postproof.__self__.c, operator.coordinator)
-        self.assertIsInstance(operator.public_postproof.__self__.public, b.public_exchange.PublicExchange)
+        self.assertIs(operator.native_preproof.__self__.c, operator.coordinator)
+        self.assertIsInstance(operator.native_preproof.__self__.public, b.public_exchange.PublicExchange)
+        with patch.object(b.proxy.ExternalCheck, 'verify_loaded_native', return_value=True) as loaded, \
+                patch.object(b.operational_proofs.LiveProofs, 'public_postproof', return_value=True):
+            self.assertIs(operator.public_postproof(), True)
+            self.assertEqual(loaded.call_count, 2)
+            loaded.assert_called_with('qa-id', 'a'*32)
 
     def test_reject_before_api(self):
         for bad in ({'owner':'wrong'}, {'admin_address':'192.0.2.6'}, {'fence':lambda:False}):

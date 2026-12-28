@@ -283,6 +283,41 @@ class ProxyTests(unittest.TestCase):
                 self.f.loaded['middlewares'][name + '@file'] = dict(
                     row, status='enabled', usedBy=[k + '@file' for k in http['routers']])
 
+    def test_native_loaded_ownership_and_routing(self):
+        original = Fixture()
+        self.maintenance(qualified=True, admin=True)
+        f = self.f
+        f.domains, f.main = original.domains, original.main
+        used = []
+        for name, row in f.main['http']['routers'].items():
+            used.append(name+'@file')
+            f.loaded['routers'][used[-1]] = dict(row, status='enabled',
+                priority=len(row['rule'].encode()), middlewares=[k+'@file' for k in row['middlewares']])
+        url = 'http://'+proxy.ALIAS+':8080/'
+        target = 'clica-qa_evolution-qa-0@file'
+        svc = f.loaded['services'][target] = dict(status='enabled', usedBy=used[::-1],
+            serverStatus={url:'UP'}, loadBalancer=dict(servers=[{'url':url}], strategy='wrr',
+                passHostHeader=True, responseForwarding={'flushInterval':'100ms'}))
+        check = lambda: f.check.verify_loaded_native('adopted-id', 'a'*32)
+        self.assertIs(check(), True)
+        with patch.dict(svc, serverStatus={url:'DOWN'}), self.assertRaises(proxy.Rejected):
+            check()
+        with patch.dict(f.loaded['routers'][used[0]], service='wrong'), self.assertRaises(proxy.Rejected):
+            check()
+        with patch.dict(f.loaded['routers'], {'kan131-evolution-qa-http@file':{}}), self.assertRaises(proxy.Rejected):
+            check()
+
+    def test_loaded_provider_qualification_is_exact(self):
+        self.f.removal()
+        key = 'http-error-page'
+        rule = self.f.check._reviewed_routers()[key]
+        rule['middlewares'] = [x+'@file' for x in rule['middlewares']]
+        self.f.loaded['routers'][key+'@file'] = dict(rule, status='enabled')
+        self.assertIs(self.f.check.verify_removed(self.f.domain), True)
+        rule['middlewares'][0] = 'redirect-to-https@docker'
+        with self.assertRaises(proxy.Rejected):
+            self.f.check.verify_removed(self.f.domain)
+
     def test_removed_exact_maintenance(self):
         for qualified in (True, False):
             for admin in (True, False):

@@ -37,6 +37,13 @@ def bind(*, api, engine, backup, runtime, docker, fixture, stage, transfer,
     proofs = operational_proofs.LiveProofs(coordinator, routing, docker, engine, runtime,
         api, external, pristine_files, public, create_domain_pin=proxy.BACKEND_SHA256)
     coordinator.workload_check = proofs.workload_check
+    def verify_publication():
+        for verify in (lambda: external.verify_loaded_native(routing.domain['id'], owner),
+                       proofs.public_postproof,
+                       lambda: external.verify_loaded_native(routing.domain['id'], owner)):
+            m.require(fence() is True and verify() is True, 'migration-publication-unproven')
+        return fence() is True
+
     return migration_operator.MigrationOperator(coordinator=coordinator, routing=routing,
         before_deploy=proofs.before_deploy, native_preproof=proofs.native_preproof,
-        public_postproof=proofs.public_postproof, managed_quiesced=proofs.managed_quiesced)
+        public_postproof=verify_publication, managed_quiesced=proofs.managed_quiesced)

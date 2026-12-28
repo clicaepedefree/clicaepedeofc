@@ -428,7 +428,9 @@ class ExternalCheck:
             if name in reviewed:
                 # Exact comparison includes middlewares and unknown fields.
                 require(key == (name + '@file' if loaded else name)
-                        and same(config, reviewed[name]), 'cleanup-reviewed-router-drift')
+                        and (same(config, reviewed[name]) or
+                             (loaded and self._qualified(config, reviewed[name]))),
+                        'cleanup-reviewed-router-drift')
                 continue
             # Only a positive literal Host, optionally narrowed by PathPrefix,
             # proves non-overlap. Never infer safety from a hostname substring:
@@ -507,7 +509,36 @@ class ExternalCheck:
         require(names == expected, 'cleanup-foreign-maintenance')
         return expected['routers']
 
-    def _loaded(self, item, prefix, maintenance_owner):
+    @staticmethod
+    def _qualified(config, expected):
+        refs = expected.get('middlewares')
+        return bool(refs) and same(config, dict(expected, middlewares=[x+'@file' for x in refs]))
+
+    def _native_rows(self, row, routes):
+        # Compare against the two already validated generated routers. Traefik
+        # computes default priority from the byte length of the rule.
+        keys = set()
+        for name, route in routes.items():
+            key = name+'@file'
+            actual = row['routers'].get(key)
+            require(type(actual) is dict and actual.get('status') == 'enabled'
+                    and self._qualified(self._router_config(actual),
+                        dict(route, priority=len(route['rule'].encode()))), 'loaded-native-router')
+            keys.add(key)
+        require(not any(k+'@file' in row['routers'] for k in native_routing.SELECTORS),
+                'loaded-legacy-selector')
+        target = next(iter(routes.values()))['service']+'@file'
+        service = row['services'].get(target)
+        url = f'http://{ALIAS}:8080/'
+        require(type(service) is dict and type(service.get('usedBy')) is list
+                and same(dict(service, usedBy=sorted(service['usedBy'])), {
+            'status': 'enabled', 'usedBy': sorted(keys), 'serverStatus': {url:'UP'},
+            'loadBalancer': {'servers':[{'url':url}], 'strategy':'wrr', 'passHostHeader':True,
+                             'responseForwarding':{'flushInterval':'100ms'}}}),
+            'loaded-native-service')
+        return keys, target
+
+    def _loaded(self, item, prefix, maintenance_owner, routes=None):
         start = time.time_ns()
         row = self.loaded_config(item['Id'], item['Networks']['easypanel']['IPAddress'])
         require(type(row) is dict and set(row) == {'schema', 'observed_at_ns', 'proxy_id',
@@ -519,8 +550,13 @@ class ExternalCheck:
         require(type(row['middlewares']) is dict, 'loaded-middlewares-shape')
         require(type(row['routers']) is dict, 'cleanup-config-shape')
         owned = self._maintenance(row, maintenance_owner)
+        services = row['services']
+        if routes is not None:
+            keys, target = self._native_rows(row, routes)
+            owned |= keys
+            services = {k:v for k,v in services.items() if k != target}
         self._absent({k: v for k, v in row['routers'].items() if k not in owned},
-                     row['services'], prefix, loaded=True)
+                     services, prefix, loaded=True)
         # Rawdata metadata is allowed, but never ignore routing-affecting fields.
         for name, expected in self.guards['http']['routers'].items():
             guard = row['routers'].get(name + '@file')
@@ -528,6 +564,21 @@ class ExternalCheck:
             config = self._router_config(guard)
             require(same(config, expected), 'loaded-guard-drift')
         return copy.deepcopy({k: row[k] for k in ('routers', 'services', 'middlewares')})
+
+    @sanitized
+    def verify_loaded_native(self, domain_id, owner):
+        require(maintenance_fence.hex_pin(owner, 32), 'native-maintenance-owner')
+        prefix = self._installed()
+        main = self._files()[0]
+        domains = self._domains(domain_id)
+        self._routes(main, prefix, domains, domain_id)
+        routes = {k:v for k,v in decode(main)['http']['routers'].items()
+                  if k.startswith(('http-'+prefix+'-', 'https-'+prefix+'-'))}
+        require(len(routes) == 2, 'loaded-native-count')
+        item = self._proxy()
+        self._loaded(item, prefix, owner, routes)
+        require(same(item, self._proxy()), 'native-proxy-drift')
+        return True
 
     @sanitized
     def verify_removed(self, domain, *, maintenance_owner=None):
