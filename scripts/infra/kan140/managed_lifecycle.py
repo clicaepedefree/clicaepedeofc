@@ -210,6 +210,22 @@ class Coordinator:
                 self._scope_owner = None
 
     @contextmanager
+    def maintenance_scope(self, lock):
+        """Borrow the same verified PREP lock, never acquire or release it here."""
+        from operational_host import SharedLock
+        require(type(lock) is SharedLock and lock.backup is self.backup
+                and lock.runtime is self.runtime and lock.acquisition_id > 0
+                and lock.held() is True, 'maintenance-lock-required')
+        generation = lock.acquisition_id
+        require(self._scope_owner is None and not self._operation_active, 'operation-scope-active')
+        self._scope_owner = threading.current_thread()
+        try:
+            yield self
+            require(lock.acquisition_id == generation and lock.held() is True, 'maintenance-lock-lost')
+        finally:
+            self._scope_owner = None
+
+    @contextmanager
     def _locked(self):
         if self._scope_owner is None:
             with self.operation_scope():

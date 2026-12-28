@@ -1,0 +1,139 @@
+"""Real migration controllers over synthetic host and panel I/O only."""
+from contextlib import contextmanager
+import unittest
+
+from managed_lifecycle_test import Harness
+from migration_operator import MigrationOperator
+import native_routing as nr
+from native_routing_test import API, Memory
+
+
+class RoundtripIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.h = h = Harness()
+        self.api, self.store = API(), Memory()
+        self.original = self.store.route
+        self.events = []
+        self.proxy_clean = True
+        locked = h.backup.locked
+
+        @contextmanager
+        def observed_lock(path):
+            self.events.append('acquire')
+            try:
+                with locked(path):
+                    yield
+            finally:
+                self.events.append('release')
+
+        h.backup.locked = observed_lock
+        h.c.workload_check = self.workload
+        self.routing = nr.Routing(self.api, self.store, self.api.read,
+                                  domain_id='kan140-native-evo', fence=lambda: h.files.held,
+                                  proxy_cleanup=self.cleanup_proxy)
+        self.operator = MigrationOperator(
+            coordinator=h.c, routing=self.routing, before_deploy=self.before_deploy,
+            native_preproof=self.preproof, public_postproof=self.postproof,
+            managed_quiesced=self.quiesced)
+
+    def workload(self, item):
+        self.assertTrue(self.h.files.held)
+        role = item['Config']['Labels']['com.docker.compose.service']
+        self.assertEqual(item['Config']['Image'], self.h.compose['services'][role]['image'])
+        return True
+
+    def before_deploy(self):
+        self.assertTrue(self.h.files.held)
+        self.assertEqual(self.h.copies, ['cutover'])
+        self.assertNotIn('deployComposeService', self.h.calls)
+        self.events.append('register')
+        return True
+
+    def preproof(self):
+        self.assertTrue(self.h.files.held)
+        self.assertEqual(self.h.owner['runtime'], 'compose')
+        self.assertTrue(self.h.enabled)
+        self.assertEqual(self.api.read(), [self.routing.domain])
+        self.assertEqual(self.store.route, self.original)
+        self.events.append('preproof')
+        return True
+
+    def postproof(self):
+        self.assertTrue(self.h.files.held)
+        routers = nr.decode(self.store.route)['http']['routers']
+        self.assertTrue(set(nr.SELECTORS).isdisjoint(routers))
+        self.h.data = 'current-managed-data'
+        self.events.append('postproof')
+        return True
+
+    def quiesced(self):
+        h = self.h
+        self.assertTrue(h.files.held)
+        self.assertFalse(h.enabled)
+        h.c.quiescent(set(h.runtime.VOLUMES.values()))
+        self.assertTrue(nr.decode(self.store.record)['external_verified'])
+        self.assertEqual(h.copied['rollback'], 'current-managed-data')
+        for service in h.sdk.services.values():
+            self.assertEqual(service['Spec']['Mode']['Replicated']['Replicas'], 0)
+        self.events.append('quiesced')
+        return True
+
+    def cleanup_proxy(self, domain):
+        self.assertTrue(self.h.files.held)
+        self.assertEqual(domain, self.routing.domain)
+        self.assertEqual(self.api.read(), [])
+        self.events.append('cleanup')
+        return self.proxy_clean
+
+    def checkpoint(self, stage):
+        self.assertTrue(self.h.files.held)
+        self.events.append(stage)
+        return True
+
+    def verify_return(self):
+        h = self.h
+        self.assertTrue(h.files.held)
+        self.assertEqual(self.store.route, self.original)
+        self.assertTrue(nr.decode(self.store.record)['restored'])
+        self.assertEqual(self.api.read(), [])
+        self.assertEqual((h.owner['runtime'], h.owner['generation']), ('swarm', 3))
+        self.assertEqual(h.owner['volumes'], h.runtime.SWARM_VOLUMES)
+        self.assertTrue(h.c.rollback_healthy(h.c.state['rollback_services']))
+        self.events.append('returned')
+        return True
+
+    def rehearse(self):
+        return self.operator.rehearse(nr.digest(self.original), checkpoint=self.checkpoint,
+                                      verify_return=self.verify_return)
+
+    def test_current_data_and_routes_return_under_one_lock(self):
+        result = self.rehearse()
+        self.assertFalse(self.h.files.held)
+        self.assertIs(result['return_verified'], True)
+        self.assertEqual(self.events, [
+            'acquire', 'cutover-intent', 'register', 'preproof', 'postproof',
+            'compose-verified', 'return-intent', 'quiesced', 'cleanup',
+            'return-published', 'returned', 'return-verified', 'release'])
+        self.assertEqual(self.api.calls, ['createDomain', 'destroyDomain'])
+        self.assertEqual(self.store.writes.count('route'), 2)
+        self.assertEqual(self.h.calls.count('deployComposeService'), 1)
+        self.assertEqual(self.h.copied, {'cutover': 'legacy-data', 'rollback': 'current-managed-data'})
+
+    def test_unproven_proxy_cleanup_blocks_resume_after_domain_deletion(self):
+        self.proxy_clean = False
+        with self.assertRaisesRegex(nr.Rejected, 'proxy-cleanup-unproven'):
+            self.rehearse()
+        self.assertFalse(self.h.files.held)
+        self.assertEqual(self.events, [
+            'acquire', 'cutover-intent', 'register', 'preproof', 'postproof',
+            'compose-verified', 'return-intent', 'quiesced', 'cleanup', 'release'])
+        self.assertEqual(self.api.calls, ['createDomain', 'destroyDomain'])
+        self.assertFalse(nr.decode(self.store.record)['restored'])
+        self.assertEqual(self.store.writes.count('route'), 1)
+        self.assertEqual(self.h.files.read('ownership.json')['state'], 'recovering')
+        self.assertFalse(self.h.enabled)
+        self.assertFalse(any(item['State']['Running'] for item in self.h.sdk.items.values()))
+
+
+if __name__ == '__main__':
+    unittest.main()
