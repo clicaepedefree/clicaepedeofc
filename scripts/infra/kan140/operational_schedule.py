@@ -184,6 +184,14 @@ class Scheduling:
         self.exercise = exercise
 
 
+def reviewed_guard_pin(manifest, expected):
+    files = manifest.get('files')
+    row = files.get(proxy.CUSTOM.as_posix()) if type(files) is dict else None
+    m.require(type(row) is dict and m.hex_pin(expected) and row.get('sha256') == expected,
+              'environment-access-guard-pin')
+    return row['sha256']
+
+
 class Environment:
     @staticmethod
     def _runtime_protocol():
@@ -223,8 +231,10 @@ class Environment:
         # Supplement source/host checks with independently loaded access policies.
         self.host_check = self.scheduling.bootstrap.check
         self.scheduling.bootstrap.check = self.bootstrap_check
+        guard_pin = reviewed_guard_pin(manifest, self.proxy.guard_sha256)
         self.complete = completion.Completion(self.docker,runtime,api,self.evidence_bytes,
-            owner=self.scope.owner,source_sha256=manifest['panel_source_sha256'],deadline_check=self.boundary)
+            owner=self.scope.owner,source_sha256=manifest['panel_source_sha256'],deadline_check=self.boundary,
+            guard_sha256=guard_pin)
         self.exclusion,self.exercise = None,None
         self.require_preparation = True
         self.prepared = self.preparation = self.preparation_runtime = None

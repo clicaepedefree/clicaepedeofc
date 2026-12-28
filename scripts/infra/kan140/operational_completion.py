@@ -19,7 +19,7 @@ from operational_exercise import ExerciseCompletion, ExerciseScope
 
 COMPOSE_SHA = '330e2732076c0f19eb525a49ea6f34fc47e042af09eb16c055c79ee798498357'
 LEGACY_SHA = '7345f5a9ddc189d8e3a27e6c06a0119cf385cf132447ccd0c88a69fbc2f1eade'
-GUARDS_SHA = 'd3ee6114728af9a3552f688f84cad8d2add8c9a60cf833fc1c6043856458f449'
+
 SERVICE_IDS = {'postgres': 'k9rn3w98kn0339uxbmxxbyh9r',
                'redis': 'w6b66qimrdsvhhyltp4ajhqub',
                'evolution': 'ub5okuqx5jkxa0d7qca6smhy1'}
@@ -40,12 +40,13 @@ const fs=require('node:fs');
 
 
 class Completion:
-    def __init__(self, docker, runtime, api, trusted_bytes, *, owner, source_sha256,
+    def __init__(self, docker, runtime, api, trusted_bytes, *, owner, source_sha256, guard_sha256,
                  deadline_check, exists=os.path.lexists):
-        m.require(m.hex_pin(owner, 32) and m.hex_pin(source_sha256), 'completion-input')
+        m.require(m.hex_pin(owner, 32) and m.hex_pin(source_sha256) and m.hex_pin(guard_sha256), 'completion-input')
         self.docker, self.runtime, self.api = docker, runtime, api
         self.read, self.owner, self.source = trusted_bytes, owner, source_sha256
         self.deadline, self.exists = deadline_check, exists
+        self.guard_sha256 = guard_sha256
         self.before = None
         self.evidence_reader = None
 
@@ -55,7 +56,7 @@ class Completion:
             m.require(not self.exists(self.runtime.ROOT / name), 'completion-data-cut-detected')
         for path, pin in ((self.runtime.ROOT / 'compose.json', COMPOSE_SHA),
                           (Path('/etc/easypanel/traefik/config/kan131-qa.yaml'), LEGACY_SHA),
-                          (Path('/etc/easypanel/traefik/config/custom.yaml'), GUARDS_SHA)):
+                          (Path('/etc/easypanel/traefik/config/custom.yaml'), self.guard_sha256)):
             m.require(m.sha(self.read(path)) == pin, 'completion-fixed-source-drift')
         spec = prep.service_record(self.api.call('inspectComposeService', panel.service_payload()))
         m.require(spec.get('type') == 'compose' and spec.get('projectName') == panel.PROJECT

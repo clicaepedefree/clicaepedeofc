@@ -27,6 +27,16 @@ from operational_schedule import Environment, Scheduling
 import operational_schedule as schedule
 
 
+class GuardManifestTests(unittest.TestCase):
+    def test_exact_guard_pin_required(self):
+        key = '/etc/easypanel/traefik/config/custom.yaml'
+        pin = m.sha(b'approved')
+        for files in (None, {}, {key: {}}, {key: {'sha256': m.sha(b'previous')}}):
+            with self.assertRaisesRegex(m.Rejected, 'environment-access-guard-pin'):
+                schedule.reviewed_guard_pin({'files': files}, pin)
+        self.assertEqual(schedule.reviewed_guard_pin({'files': {key: {'sha256': pin}}}, pin), pin)
+
+
 class SyntheticWorld:
     """Mutable observations, never an unconditional authorization gate."""
 

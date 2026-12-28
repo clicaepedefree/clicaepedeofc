@@ -58,7 +58,7 @@ class Fixture:
             self.net['Containers'][cid] = {'EndpointID': endpoint, 'IPv4Address': ip + '/24'}
         self.check = proxy.ExternalCheck(self, self, self, admin_address='192.0.2.10',
                                          default_hostname='qa.easypanel.host', loaded_config=self.loaded_config)
-        self.custom = raw(self.check.guards)
+        self.custom = json.dumps(self.check.guards).encode()
         name = 'clica-qa_evolution-qa-0'
         common = {'rule': f'Host({json.dumps(panel.HOSTNAME)}) && PathPrefix("/")',
                   'service': name, 'priority': 0}
@@ -117,11 +117,15 @@ class Fixture:
 class ProxyTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture()
-        # Explicitly replace production hashes for synthetic fixtures only.
-        for name, value in (('BACKEND_SHA256', self.f.source), ('CUSTOM_SHA256', self.f.custom)):
-            patcher = patch.object(proxy, name, hashlib.sha256(value).hexdigest())
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.object(proxy, 'BACKEND_SHA256', hashlib.sha256(self.f.source).hexdigest())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_previous_admin_address_rejected(self):
+        self.f.custom = json.dumps(proxy.panel_access.access_guards(
+            '192.0.2.253', 'qa.easypanel.host')).encode()
+        with self.assertRaisesRegex(proxy.Rejected, 'access-guard-pin'):
+            self.observe()
 
     def observe(self):
         return self.f.check.verify_domain_backend(panel.HOSTNAME, 'adopted-id', self.f.evo)
@@ -200,7 +204,7 @@ class ProxyTests(unittest.TestCase):
         doc = json.loads(self.f.custom)
         doc['http']['routers'].pop('kan140-deny-alternate-https')
         self.f.custom = raw(doc)
-        with patch.object(proxy, 'CUSTOM_SHA256', hashlib.sha256(self.f.custom).hexdigest()):
+        with patch.object(self.f.check, 'guard_sha256', hashlib.sha256(self.f.custom).hexdigest()):
             with self.assertRaisesRegex(proxy.Rejected, 'access-guard-rules'):
                 self.observe()
 
