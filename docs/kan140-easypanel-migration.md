@@ -1,5 +1,21 @@
 # KAN-140 - Migracao de gestao da Evolution QA
 
+## KAN-162: confirmar a etapa ExecStartPost da recuperacao
+
+No ensaio do #206, a retomada parou em restore-job-root-missing na
+confirmacao do sexto timer. O journal mostra kan133-recover em execucao
+nessa janela, mas o recibo nao identifica o PID. Em ciclos reais seguintes
+observamos MainPID=0 e ControlPID ativo durante activating/start-post.
+
+Somente na retomada de kan133-recover ja autorizada, descartar essa
+observacao e exigir uma nova leitura ociosa. A prova correlaciona o
+ControlPID com o ExecStartPost exato de restore-recover.py, o MainPID
+quando visto, o job, a invocacao, o boot e o disparo do timer. A janela
+de conclusao usa a entrada em inatividade: o processo principal pode
+ter terminado antes da amostra. Exigir sucesso e duas leituras estaveis.
+Nao repetir comandos, nao estender o prazo, nao liberar um processo
+desconhecido e nao aceitar recuperacao manual como ensaio aprovado.
+
 ## KAN-162: inventario de processos durante a pausa
 
 No ensaio apos o PR 194, os seis timers pararam, mas a abertura inicial

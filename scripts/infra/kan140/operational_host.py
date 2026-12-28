@@ -179,6 +179,7 @@ class Process:
     exe: str
     cgroup: str
     monitor_child: tuple | None = None
+    recovery_sha256: str | None = None
 
 
 class FixedHostRunner:
@@ -271,7 +272,7 @@ def read_processes():
     raise m.Rejected('host-process-unstable')
 
 
-def _monitor_child(path, read, before, argv, group):
+def _monitor_child(path, read, before, argv, group, *, systemd_root=False):
     # Keep the executable open across the second identity read. Docker can
     # finish before the classifier gets to this PID (or even during hashing).
     with (path / 'exe').open('rb') as image:
@@ -286,7 +287,9 @@ def _monitor_child(path, read, before, argv, group):
                   and os.path.samestat(info, (path / 'exe').stat()), 'monitor-child-drift')
         after = read('stat')
         parent = lambda raw: int(raw.rsplit(b')', 1)[1].split()[1])
-        m.require(parent(before) == parent(after) > 1, 'monitor-child-parent')
+        m.require(parent(before) == parent(after)
+                  and (parent(after) == 1 if systemd_root else parent(after) > 1),
+                  'monitor-child-parent')
         digest = hashlib.file_digest(image, 'sha256').hexdigest()
         end = os.fstat(image.fileno())
         m.require((info.st_size, info.st_ctime_ns) == (end.st_size, end.st_ctime_ns),
@@ -314,8 +317,13 @@ def _read_process_snapshot(deadline):
                 group = read('cgroup').decode('ascii')
                 exe = os.readlink(path / 'exe') if argv else ''
                 child = None
+                recovery = None
                 if exe == '/usr/bin/docker' and group.splitlines() == ['0::/system.slice/kan133-monitor.service']:
                     after, child = _monitor_child(path, read, before, argv, group)
+                elif (group.splitlines() == ['0::/system.slice/kan133-recover.service']
+                      and argv in (('/usr/bin/python3', '/opt/clicaepede/kan133/backup.py', 'recover'),
+                                   ('/usr/bin/python3', '/opt/clicaepede/kan133/restore-recover.py'))):
+                    after, (_, recovery) = _monitor_child(path, read, before, argv, group, systemd_root=True)
                 else:
                     after = read('stat')
             except (FileNotFoundError, ProcessLookupError):
@@ -328,7 +336,8 @@ def _read_process_snapshot(deadline):
                 raise
             identity = lambda raw: raw.rsplit(b')', 1)[1].split()[19]
             m.require(identity(before) == identity(after), 'host-process-reused')
-            result.append(Process(int(entry.name), identity(before).decode('ascii'), argv, exe, group, child))
+            result.append(Process(int(entry.name), identity(before).decode('ascii'), argv, exe, group,
+                                  child, recovery))
     return tuple(result)
 
 

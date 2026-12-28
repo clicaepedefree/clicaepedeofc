@@ -79,6 +79,7 @@ class ReleaseSample:
         self.host_phase = False
         self.exited = set()
         self.seen = {}
+        self.post_pids = {}
         self.settle_until = None
 
     def observe(self, unit, job):
@@ -465,18 +466,24 @@ class BootstrapReadCheck:
                 required[unit] = pid
             pending = required.items()
         for unit, pid in pending:
+            post_pid = self.sample.post_pids.get(unit)
             vanished = unit in self.sample.jobs and unit not in self.initial_jobs
             if (self.sample.host_phase or unit in self.sample.seen) and unit in self.sample.jobs:
                 vanished = unit not in busy_units
                 m.require(unit not in self.sample.exited or vanished, 'bootstrap-root-reappeared')
-            if pid is not None and self.sample.live.get(unit) == pid:
+            if post_pid is not None:
+                m.require(vanished and unit not in busy_units
+                          and all(proc.pid != post_pid for proc in processes),
+                          'bootstrap-post-reappeared')
+            if post_pid is None and pid is not None and self.sample.live.get(unit) == pid:
                 continue
             if pid is None and not vanished:
                 continue
             m.require(vanished and unit not in busy_units and all(proc.pid != pid for proc in processes)
                       and callable(self.completed_app)
                       and self._read(self.completed_app, unit, self.sample.jobs[unit], pid,
-                                     self.boot_id, self.sample.started_us) is True,
+                                     self.boot_id, self.sample.started_us,
+                                     *((post_pid,) if post_pid is not None else ())) is True,
                       'bootstrap-unverified-new-root')
         self._updates(frame, activities)
         if not (self.sample and self.sample.torn and job_entered):
