@@ -29,7 +29,8 @@ def bind_rehearsal(*, lock, policy_sha256, route_sha256, instance_ids_sha256, **
                                               deadline=kwargs['deadline'])
     return Supervisor(operator, lock=lock, owner=kwargs['owner'], policy_sha256=policy_sha256,
                       route_sha256=route_sha256, deadline=kwargs['deadline'],
-                      verify_public_return=partial(proofs.public_return, exchange, instance_ids_sha256))
+                      instance_ids_sha256=instance_ids_sha256,
+                      verify_public_return=partial(proofs.public_return, exchange))
 
 
 def _build(*, api, engine, backup, runtime, docker, fixture, stage, transfer,

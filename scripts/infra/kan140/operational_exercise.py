@@ -1,4 +1,5 @@
-"""PRIVATE dependency-only MAINTENANCE_EXERCISE_NO_DATA_CUT orchestration.
+"""Dependency-only scheduling. The following restrictions apply to the no-cut
+scope. QA_ROUNDTRIP_GENERATION_3 separately requires PREP and a bound supervisor.
 
 MAIN must put MERGED189 scripts/infra/kan140 FIRST on sys.path before import;
 never load the obsolete private operational_proxy. No CLI, discovery or live I/O.
@@ -284,7 +285,7 @@ class Bootstrap:
     def __init__(self, scope: ExerciseScope, lock: h.SharedLock,
                  bootstrap_check: BootstrapCheck, supervision_check: Callable[[], bool],
                  *, deadline: float, clock=time.monotonic):
-        m.require(type(scope) is ExerciseScope and scope.scope == x.EXERCISE_SCOPE
+        m.require(type(scope) is ExerciseScope and scope.scope in (x.EXERCISE_SCOPE, x.RETURN_SCOPE)
                   and m.hex_pin(scope.owner, 32) and type(scope.pins) is m.Pins
                   and type(scope.host_pins) is h.HostPins
                   and scope.pins.policy_sha256 == scope.host_pins.policy_sha256
@@ -370,8 +371,7 @@ class MaintenanceExercise:
                   and fence.store.sleep == sleep
                   and exclusion.guards is fence.store and exclusion.evo is evo_store
                   and exclusion.release is release.journal
-                  and exclusion.manifest.get('exercise_scope') == x.EXERCISE_SCOPE
-                  and exclusion.manifest.get('panel_source_kind') == 'fixture'
+                  and x.reviewed_scope(exclusion.manifest, scope.scope)
                   and exclusion.end == bootstrap.deadline,
                   'exercise-binding-scope')
         m.require(all(callable(c) for c in (loaded_guard, complete, sleep,
@@ -423,6 +423,14 @@ class MaintenanceExercise:
         m.require(not self.used and not self.failed, 'exercise-manual-reconcile-required')
         self.used = True
         try:
+            returning = self.scope.scope == x.RETURN_SCOPE
+            if returning:
+                from roundtrip_release import Completion
+                m.require(type(self.complete) is Completion and self.preparation is not None
+                          and self.complete is self.host.complete is self.exclusion.complete
+                          is self.release_bindings.completion_check
+                          and self.complete.lock is self.lock and self.complete.scope == self.scope
+                          and self.complete.prepared == self.preparation, 'roundtrip-binding')
             self.phase = 'lock'
             self._held(False)
             with self.lock.acquire(timeout=1):
@@ -469,9 +477,12 @@ class MaintenanceExercise:
                 self.exclusion.mark_armed(verification)
                 self._save('armed', verification=asdict(verification))
                 self.phase = 'completion'
-                completion = self.complete(self.scope, verification)
-                self._held()
-                m.require(type(completion) is ExerciseCompletion
+                if returning:
+                    completion = self.complete.execute(verification, self.exclusion.manifest)
+                else:
+                    completion = self.complete(self.scope, verification)
+                    self._held()
+                    m.require(type(completion) is ExerciseCompletion
                           and completion.scope == self.scope.scope
                           and completion.owner == self.scope.owner
                           and type(completion.verification) is m.Verification
@@ -482,6 +493,7 @@ class MaintenanceExercise:
                           and type(completion.completion_id) is str
                           and re.fullmatch('[A-Za-z0-9_-]{1,128}', completion.completion_id),
                           'exercise-completion-proof')
+                self._held()
                 m.require(self.fence.verify() == verification, 'exercise-verification-drift')
                 self._save('exercise-completed', completion=asdict(completion))
                 self.proof = m.SuccessProof(verification, completion.completion_id)

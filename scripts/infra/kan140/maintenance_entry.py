@@ -82,10 +82,13 @@ def _exception_chain(exc, env):
 def run_environment(env, *, mode='Preflight', exclusive_window_confirmed=False):
     phase = 'authorization'
     try:
-        m.require(type(env) is Environment and mode in ('Preflight', 'Execute'),
+        from operational_exclusion import RETURN_SCOPE
+        m.require(type(env) is Environment and mode in ('Preflight', 'Execute', 'Roundtrip'),
                   'entry-scope-required')
+        returning = getattr(getattr(env, 'scope', None), 'scope', None) == RETURN_SCOPE
+        m.require(mode == 'Preflight' or (mode == 'Roundtrip') == returning, 'entry-mode-mismatch')
         m.require(type(exclusive_window_confirmed) is bool and
-                  (mode != 'Execute' or exclusive_window_confirmed),
+                  (mode == 'Preflight' or exclusive_window_confirmed),
                   'entry-exclusive-window-required')
         m.require(env.boundary() is True, 'entry-supervision-required')
         phase = 'preflight' if mode == 'Preflight' else 'preparation'
@@ -99,14 +102,14 @@ def run_environment(env, *, mode='Preflight', exclusive_window_confirmed=False):
         attempted = getattr(env, 'maintenance_attempted', False) is True
         preparation = getattr(env, 'preparation', None)
         reconcile = attempted or getattr(preparation, 'started', False) is True
-        current = getattr(env, 'phase', phase) if mode == 'Execute' else phase
+        current = getattr(env, 'phase', phase) if mode in ('Execute', 'Roundtrip') else phase
         exercise = getattr(env, 'exercise', None)
         if current == 'exercise' and exercise is not None:
             current = exercise.phase
         # No exception messages, locals, argv, API payloads or credentials leave
         # this boundary. Source locations aid diagnosis without revealing values.
         chain = _exception_chain(exc, env)
-        return dict(status='unproven', mode=mode if mode in ('Preflight', 'Execute') else 'invalid',
+        return dict(status='unproven', mode=mode if mode in ('Preflight', 'Execute', 'Roundtrip') else 'invalid',
                     phase=current, production_cutover=False,
                     maintenance_attempted=attempted, manual_reconcile_required=reconcile,
                     error_code='operator-rejected-inspect-private-journals',

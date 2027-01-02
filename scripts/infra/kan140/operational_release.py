@@ -111,6 +111,7 @@ class TwoPhaseRelease:
                 m.require(store.read(path) is None, 'release-delete-unconfirmed')
                 self._save('guard-delete-intent', deleted=self.value['deleted'] + [label])
             self._save('maintenance-committed-timer-restore-pending')
+            self.committed_proof = proof
             self.ready = True
         except BaseException:
             self.ready = False
@@ -164,6 +165,9 @@ class TwoPhaseRelease:
                     continue
                 self._checkpoint('timer-start-intent', start_intent=state.name)
                 self._held(False)
+                if self.value['proof']['completion_id'].startswith('roundtrip-'):
+                    m.require(self.complete(self.committed_proof) is True, 'release-return-drift')
+                    self._held(False)
                 self.runner('start', state.name)
                 self.expected = tuple(replace(s, active=True) if n == i else s
                                       for n, s in enumerate(self.expected))

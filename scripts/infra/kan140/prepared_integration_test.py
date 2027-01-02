@@ -16,8 +16,8 @@ from operational_schedule_test import SyntheticWorld
 
 
 class PreparedWorld:
-    def __init__(self, *, all_active=False, all_inactive=False, queued_on_stop=False):
-        self.world = w = SyntheticWorld(deadline=1800)
+    def __init__(self, *, all_active=False, all_inactive=False, queued_on_stop=False, world=SyntheticWorld):
+        self.world = w = world(deadline=1800)
         self.f = f = w.f
         if all_active:
             f.harness.timers.states = tuple(replace(s, active=True) for s in f.original_timers)

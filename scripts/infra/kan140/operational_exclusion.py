@@ -59,11 +59,28 @@ class HelperIdentity:
 
 TRUSTED_LISTENER = 'TRUSTED_EXISTING_OS_SHUTDOWN_LISTENER'
 EXERCISE_SCOPE = 'MAINTENANCE_EXERCISE_NO_DATA_CUT'
+RETURN_SCOPE = 'QA_ROUNDTRIP_GENERATION_3'
+
+
+def reviewed_scope(manifest, scope):
+    if manifest.get('exercise_scope') != scope:
+        return False
+    if scope == EXERCISE_SCOPE:
+        return manifest.get('panel_source_kind') == 'fixture'
+    return (scope == RETURN_SCOPE and manifest.get('panel_source_kind') == 'roundtrip'
+            and manifest.get('exclusive_window') is True
+            and manifest.get('shutdown_helper', {}).get('mode') == 'LOADED_IDENTITY'
+            and all(m.hex_pin(manifest.get(k)) for k in
+                    ('returned_panel_sha256', 'legacy_route_sha256', 'instance_ids_sha256')))
+
+
 REHEARSAL_SECONDS = 1800
 REHEARSAL_DEADLINE = REHEARSAL_SECONDS - 20
 
 
 def deadline_limit(manifest):
+    if reviewed_scope(manifest, RETURN_SCOPE):
+        return REHEARSAL_DEADLINE
     if (manifest.get('exercise_scope') == EXERCISE_SCOPE
             and manifest.get('panel_source_kind') == 'fixture'
             and manifest.get('exclusive_window') is True):
@@ -483,11 +500,14 @@ class Exclusion:
                   'exclusion-panel-active-actions')
         service = prep.service_record(self.api.call('inspectComposeService', panel.service_payload()))
         spec = service.get('source')
+        pin = self.manifest['panel_source_sha256']
+        if self.manifest.get('exercise_scope') == RETURN_SCOPE and self.complete.returned:
+            pin = self.manifest['returned_panel_sha256']
         m.require(service.get('type') == 'compose' and service.get('projectName') == panel.PROJECT
                   and service.get('name') == panel.SERVICE and type(spec) is dict
                   and service.get('enabled') is False
                   and spec.get('type') == 'inline' and type(spec.get('content')) is str
-                  and m.sha(spec['content'].encode('utf8')) == self.manifest['panel_source_sha256'],
+                  and m.sha(spec['content'].encode('utf8')) == pin,
                   'exclusion-panel-source-drift')
         self.proxy._installed()
         files = self.proxy._files()

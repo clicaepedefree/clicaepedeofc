@@ -112,12 +112,11 @@ class BootstrapReadCheck:
                  *, lock: h.SharedLock, bindings: ReadBindings, original_states: tuple,
                  boot_id: str, deadline: float, clock=time.monotonic, read_seconds=5,
                  preparation_check=None, completed_app=None):
-        m.require(type(scope) is ExerciseScope and scope.scope == x.EXERCISE_SCOPE
+        m.require(type(scope) is ExerciseScope and scope.scope in (x.EXERCISE_SCOPE, x.RETURN_SCOPE)
                   and type(manifest) is dict and m.hex_pin(approved_sha256)
                   and m.sha(m.encode(manifest)) == approved_sha256
                   and scope.pins.policy_sha256 == scope.host_pins.policy_sha256 == approved_sha256
-                  and manifest.get('exercise_scope') == x.EXERCISE_SCOPE
-                  and manifest.get('panel_source_kind') == 'fixture'
+                  and x.reviewed_scope(manifest, scope.scope)
                   and manifest.get('owner') == scope.owner and m.hex_pin(scope.owner, 32)
                   and manifest.get('exclusive_window') is True
                   and manifest.get('complete_known_sources') is True
@@ -233,12 +232,17 @@ class BootstrapReadCheck:
             return None
         proof = getattr(host, 'proof', None)
         row = host.value.get('exercise', {}).get('completion', {})
+        if self.scope.scope == x.RETURN_SCOPE:
+            from roundtrip_release import valid_record
+            complete = valid_record(row, self.scope, plan.get('preparation'))
+        else:
+            complete = (row.get('no_data_cut') is True and m.hex_pin(row.get('baseline_sha256'))
+                        and row.get('baseline_sha256') == row.get('final_sha256'))
         m.require(type(proof) is m.SuccessProof and type(proof.verification) is m.Verification
                   and proof.verification.owner == self.scope.owner
                   and proof.verification.writer_scope_sha256 == self.pins.writer_scope_sha256
-                  and row.get('scope') == x.EXERCISE_SCOPE and row.get('owner') == self.scope.owner
-                  and row.get('no_data_cut') is True and m.hex_pin(row.get('baseline_sha256'))
-                  and row.get('baseline_sha256') == row.get('final_sha256')
+                  and row.get('scope') == self.scope.scope and row.get('owner') == self.scope.owner
+                  and complete
                   and row.get('completion_id') == host.value.get('completion_id') == proof.completion_id
                   and x.p.same(row.get('verification'), asdict(proof.verification))
                   and plan.get('owner') == self.scope.owner
