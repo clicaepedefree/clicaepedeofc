@@ -34,8 +34,19 @@ Testes: roundtrip_integration_test simula I/O com controladores reais;
 route_roundtrip_native_test usa Traefik real com backends sinteticos no CI.
 Nenhum desses testes altera o projeto QA no EasyPanel.
 
-Antes do corte: integrar a liberacao do supervisor e a exclusao por fase (o escopo
-MAINTENANCE_EXERCISE_NO_DATA_CUT rejeita mudancas de controlador e volumes),
+A retomada apos reversao requer o modo explicito Roundtrip e manifesto
+QA_ROUNDTRIP_GENERATION_3 com identidade carregada (LOADED_IDENTITY) ou
+aprovacao especifica approved_listener_scope=QA_ROUNDTRIP_GENERATION_3 para
+o listener existente (integridade do script carregado NAO comprovada, janela
+sem sinais ou desligamento, identidade e ociosidade verificadas), hashes
+da rota, instancia e fonte devolvida. Execute continua restrito ao ensaio
+sem troca de dados. O factory supervisionado cria o operador sob a trava do
+PREP; nao reutilizar o manifesto, boot, journals ou provas de uma janela antiga.
+Antes de cada start comparar recibo, PREP, writers, volumes, rota e silencio.
+Os testes roundtrip_release_test usam transportes simulados, nao sao aceite da VPS.
+
+Antes do corte: validar a identidade carregada do listener, preparar um novo
+pacote supervisionado com factory e exclusao por fase na janela atual,
 verificar a rota nativa efetivamente carregada, ensaiar reversao completa e
 revisar os pins do novo pacote. Falha apos publicacao exige manter bloqueios
 e verificar a contencao dos escritores; nao reativar volumes antigos, repetir

@@ -120,7 +120,8 @@ class SyntheticFixture:
         if manifest_setup is not None:
             manifest_setup(self.fx)
         self.fx.build(deadline=deadline)
-        self.scope = e.ExerciseScope(self.fx.owner, self.fx.pins, self.fx.host_pins)
+        self.scope = e.ExerciseScope(self.fx.owner, self.fx.pins, self.fx.host_pins,
+                                     scope=self.fx.manifest['exercise_scope'])
         self.lock_state = SyntheticLock(self)
         self.lock = object.__new__(h.SharedLock)
         self.lock.held, self.lock.acquire = self.lock_state.held, self.lock_state.acquire

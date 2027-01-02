@@ -569,6 +569,20 @@ class ExclusionTests(unittest.TestCase):
         self.assertEqual(self.f.ex.manifest['shutdown_helper']['loaded_script_bytes'], 'UNPROVEN')
         self.assertFalse(hasattr(self.f.helper, 'source_identity'))
 
+    def test_return_listener_needs_separate_review_and_stable_identity(self):
+        self.actor_fixture()
+        self.f.manifest.update(exercise_scope=x.RETURN_SCOPE, panel_source_kind='roundtrip',
+                               returned_panel_sha256='a'*64, instance_ids_sha256='b'*64,
+                               legacy_route_sha256='c'*64)
+        with self.rejected('actor-scope-required'):
+            self.f.build()
+        self.f.manifest['approved_listener_scope'] = x.RETURN_SCOPE
+        self.f.build(completion_check=Mock(returned=False))
+        self.assertTrue(self.f.check().no_other_mutators)
+        self.f.helper = replace(self.f.helper, main_pid=self.f.helper.pid+1)
+        with self.rejected('listener-identity'):
+            self.f.check()
+
     def test_actor_mode_missing_reader_rejected(self):
         self.actor_fixture()
         with self.rejected('actor-scope-required'):

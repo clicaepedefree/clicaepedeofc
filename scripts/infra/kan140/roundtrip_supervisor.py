@@ -19,7 +19,7 @@ RECORD = 'roundtrip.json'
 
 class Supervisor:
     def __init__(self, operator, *, lock, owner, policy_sha256, route_sha256,
-                 deadline, verify_public_return):
+                 deadline, verify_public_return, instance_ids_sha256=None):
         self.op = operator
         self.c, self.r = operator.coordinator, operator.routing
         m.require(type(lock) is SharedLock and lock.backup is self.c.backup
@@ -31,6 +31,8 @@ class Supervisor:
         self.lock, self.acquisition = lock, lock.acquisition_id
         self.thread, self.deadline = threading.current_thread(), deadline
         self.owner, self.policy, self.route = owner, policy_sha256, route_sha256
+        m.require(instance_ids_sha256 is None or m.hex_pin(instance_ids_sha256), 'instance-pin')
+        self.instance_ids_sha256 = instance_ids_sha256
         self.public = verify_public_return
         self.previous = None
         self.used = False
@@ -137,7 +139,10 @@ class Supervisor:
         self._unchanged()
         entry = self.previous['history'][-1]
         m.require(entry['stage'] == 'return-published', 'roundtrip-public-order')
-        return self.public(entry['evidence']['writers']['evolution']['id'])
+        cid = entry['evidence']['writers']['evolution']['id']
+        if self.instance_ids_sha256 is not None:
+            return self.public(self.instance_ids_sha256, cid)
+        return self.public(cid)
 
     def run(self):
         m.require(not self.used, 'roundtrip-single-use')

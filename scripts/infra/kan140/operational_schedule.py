@@ -203,11 +203,14 @@ class Environment:
                   'prepared-runtime-protocol-mismatch')
 
     def __init__(self, backup, runtime, api, manifest, approved_sha256, *, admin_address,
-                 default_hostname, deadline, clock=time.monotonic):
+                 default_hostname, deadline, clock=time.monotonic, roundtrip_factory=None):
         self._runtime_protocol()
+        mode = x.EXERCISE_SCOPE if roundtrip_factory is None else x.RETURN_SCOPE
+        self.roundtrip_factory = roundtrip_factory
         m.require(type(manifest) is dict and m.sha(m.encode(manifest)) == approved_sha256
-                  and manifest.get('exercise_scope') == x.EXERCISE_SCOPE
-                  and manifest.get('panel_source_kind') == 'fixture'
+                  and x.reviewed_scope(manifest, mode)
+                  and (mode == x.EXERCISE_SCOPE or (callable(roundtrip_factory)
+                       and manifest['legacy_route_sha256'] == completion.LEGACY_SHA))
                   and str(runtime.ROOT) == '/etc/clicaepede/kan140', 'environment-reviewed-scope')
         self.backup,self.runtime,self.api,self.manifest = backup,runtime,api,manifest
         self.clock,self.end = clock,deadline
@@ -217,7 +220,7 @@ class Environment:
                       tuple(map(tuple,manifest['timer_pins'])))
         host_pins = h.HostPins(approved_sha256,tuple(map(tuple,manifest['host_unit_pins'])),
                               tuple(map(tuple,manifest['host_source_pins'])))
-        self.scope = e.ExerciseScope(manifest['owner'],pins,host_pins)
+        self.scope = e.ExerciseScope(manifest['owner'],pins,host_pins,scope=mode)
         self.docker = managed.Docker(runtime.ROOT, seconds=deadline-clock())
         self.proxy_files = proxy.ProxyFiles(self.boundary)
         proxy_runtime = type('ReadOnlyProxyRuntime',(),{})()
@@ -338,12 +341,15 @@ class Environment:
         files = self.proxy._files()
         m.require(m.sha(self.evidence_bytes(Path('/etc/easypanel/traefik/config/kan131-qa.yaml')))
                   == completion.LEGACY_SHA, 'environment-legacy-route')
+        pin = self.manifest['panel_source_sha256']
+        if self.manifest.get('exercise_scope') == x.RETURN_SCOPE and getattr(self.complete, 'returned', False):
+            pin = self.manifest['returned_panel_sha256']
         row = prep.service_record(self.api.call('inspectComposeService',panel.service_payload()))
         m.require(row.get('type') == 'compose' and row.get('projectName') == panel.PROJECT
                   and row.get('name') == panel.SERVICE and row.get('enabled') is False
                   and row.get('source',{}).get('type') == 'inline'
                   and type(row['source'].get('content')) is str
-                  and m.sha(row['source']['content'].encode('utf8')) == self.manifest['panel_source_sha256'],
+                  and m.sha(row['source']['content'].encode('utf8')) == pin,
                   'environment-panel-fixture')
         m.require(prep.actions_terminal(self.api.call('listActions',panel.actions_payload())) is True,
                   'environment-panel-actions')
@@ -412,7 +418,7 @@ class Environment:
         self.boundary()
         for path in (m.GUARD,m.JOURNAL,h.EVO_GUARD,h.HOST_JOURNAL,h.RELEASE_JOURNAL,
                      self.runtime.ROOT/'managed',self.runtime.ROOT/'ownership.json',
-                     self.runtime.ROOT/'lifecycle.json'):
+                     self.runtime.ROOT/'lifecycle.json',self.runtime.ROOT/'roundtrip.json'):
             m.require(not os.path.lexists(path), 'environment-existing-transaction')
         for path in self.manifest['files']:self.readers.source(path,65536)
         for path in self.manifest['directory_entries']:self.readers.directory(path)
@@ -448,7 +454,17 @@ class Environment:
                                      policy_check=boot.journal_policy,lock=self.lock)
             release_journal = h.JsonJournal(self.backup,self.runtime,h.RELEASE_JOURNAL,
                                              policy_check=boot.journal_policy,lock=self.lock)
-            self.complete.evidence_reader = lambda:self.runtime.json_object(self.evidence_bytes(h.HOST_JOURNAL))
+            evidence = lambda:self.runtime.json_object(self.evidence_bytes(h.HOST_JOURNAL))
+            if self.scope.scope == x.RETURN_SCOPE:
+                from roundtrip_release import Completion
+                import native_routing
+                self.complete = Completion(self.scope, self.lock, self.prepared,
+                    self.preparation.verify_reference, lambda: self.roundtrip_factory(self),
+                    evidence, native_routing.Files(self.boundary), self.boundary)
+                execute = self.complete
+            else:
+                self.complete.evidence_reader = evidence
+                execute = self.complete.exercise
             host_runner = h.FixedHostRunner()
             if not self.maintenance_attempted:
                 host_runner = FirstStop(host_runner, self._require_start_budget)
@@ -481,7 +497,7 @@ class Environment:
                             self.scope.pins,self.scope.owner)
             self.exercise = e.MaintenanceExercise(bootstrap=boot,host=host,evo_store=evo,fence=fence,
                 exclusion=self.exclusion,release=e.ReleaseBindings(release_journal,self.complete,reader,runner),
-                loaded_guard=self.evo_loaded,complete=self.complete.exercise,wait_seconds=60)
+                loaded_guard=self.evo_loaded,complete=execute,wait_seconds=60)
             if getattr(self, 'require_preparation', False):
                 self.exercise.preparation = self.prepared
                 self.exercise.preparation_check = self.preparation.authenticate
@@ -489,7 +505,7 @@ class Environment:
         return self.exercise
 
     def execute(self):
-        """One complete PREP/maintenance/restore transaction, never data cutover."""
+        """Run only the mode bound to the reviewed manifest at construction."""
         self.phase = 'preparation'
         self._require_start_budget()
         m.require(self.readers.check_calendar() is True, 'calendar-unproven')
@@ -519,7 +535,9 @@ class Environment:
                   == {u:(active, sub) for u, active, sub in self.prepared.host_original},
                   'environment-original-host-not-restored')
         self.phase = 'completed'
-        return dict(status='pass', mode='maintenance-exercise-no-data-cut', approval=False,
+        mode = ('qa-roundtrip-generation-3' if self.scope.scope == x.RETURN_SCOPE
+                else 'maintenance-exercise-no-data-cut')
+        return dict(status='pass', mode=mode, approval=False,
                     production_cutover=False, maintenance_armed=False,
                     completion_id=proof.completion_id, original_timers_restored=True,
                     original_host_dispatchers_restored=True, calls_and_bot_paused=True)
