@@ -67,9 +67,18 @@ def reviewed_scope(manifest, scope):
         return False
     if scope == EXERCISE_SCOPE:
         return manifest.get('panel_source_kind') == 'fixture'
+    helper = manifest.get('shutdown_helper')
+    if type(helper) is not dict:
+        return False
+    listener = (helper.get('mode') == TRUSTED_LISTENER
+                and manifest.get('approved_listener_scope') == RETURN_SCOPE
+                and manifest.get('no_signal_human_window') is True
+                and manifest.get('no_shutdown_human_window') is True
+                and helper.get('actor_trust_assumption') == ACTOR_ASSUMPTION
+                and helper.get('loaded_script_bytes') == helper.get('loaded_script_integrity') == 'UNPROVEN')
     return (scope == RETURN_SCOPE and manifest.get('panel_source_kind') == 'roundtrip'
             and manifest.get('exclusive_window') is True
-            and manifest.get('shutdown_helper', {}).get('mode') == 'LOADED_IDENTITY'
+            and (helper.get('mode') == 'LOADED_IDENTITY' or listener)
             and all(m.hex_pin(manifest.get(k)) for k in
                     ('returned_panel_sha256', 'legacy_route_sha256', 'instance_ids_sha256')))
 
@@ -205,8 +214,7 @@ class Exclusion:
                       and helper['loaded_script_bytes'] == 'UNPROVEN'
                       and helper['loaded_script_integrity'] == 'UNPROVEN'
                       and helper['actor_trust_assumption'] == ACTOR_ASSUMPTION
-                      and manifest.get('exercise_scope') == EXERCISE_SCOPE
-                      and manifest.get('panel_source_kind') == 'fixture'
+                      and reviewed_scope(manifest, manifest.get('exercise_scope'))
                       and manifest.get('no_signal_human_window') is True
                       and manifest.get('no_shutdown_human_window') is True
                       and callable(idle_boundary_reader), 'exclusion-actor-scope-required')
